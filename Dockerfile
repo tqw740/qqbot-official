@@ -19,8 +19,10 @@ RUN pnpm run build && pnpm prune --prod
 
 FROM node:22-slim AS runner
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends git ca-certificates \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates tzdata \
+  && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+  && echo Asia/Shanghai > /etc/timezone \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -33,6 +35,7 @@ COPY --from=builder /app/src ./src
 
 ENV NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=512 \
+    TZ=Asia/Shanghai \
     CORTICO_HOME=/data/home \
     CORTICO_EXTENSIONS_DIR=/data/extensions \
     QQBOT_HOST=0.0.0.0 \

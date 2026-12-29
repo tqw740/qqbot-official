@@ -15,6 +15,7 @@ services:
       - path: .env
         required: false
     environment:
+      TZ: "${TZ:-Asia/Shanghai}"
       QQBOT_HOST: "0.0.0.0"
       QQBOT_PORT: "17788"
       QQ_PUSH_HOST: "0.0.0.0"

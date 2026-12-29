@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 import type { Language } from 'cortico/core/language.ts';
 import type { WorldPanelDecl } from 'cortico/core/types.ts';
-import { decodeText } from 'cortico/core/util.ts';
+import { decodeText, nowIso, SYSTEM_TIMEZONE } from 'cortico/core/util.ts';
 import type { GitWorkspaceMemory } from './memory.ts';
 import { AUTHOR_OPERATOR } from './workspaceGit.ts';
 import { panelText } from './strings.ts';
@@ -78,7 +78,7 @@ function buildTree(absDir: string, rel: string): WorkspaceNode[] {
     try {
       const st = statSync(abs);
       node.size = st.size;
-      node.mtime = st.mtime.toISOString();
+      node.mtime = nowIso(SYSTEM_TIMEZONE, st.mtime);
     } catch {
       // readdir 与 stat 之间文件可能消失;少一组读数不影响这一格能不能点开
     }
@@ -145,7 +145,7 @@ function readFilePanel(t: Text, ws: GitWorkspaceMemory, rel: string): WorkspaceF
     content,
     revision: revisionOf(buf),
     size: st.size,
-    mtime: st.mtime.toISOString(),
+    mtime: nowIso(SYSTEM_TIMEZONE, st.mtime),
   };
 }
 

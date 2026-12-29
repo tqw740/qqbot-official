@@ -67,7 +67,7 @@ export interface GitStatus {
 
 const FS = '\x1f';
 const RS = '\x1e';
-const LOG_FMT = `%H${FS}%an${FS}%ae${FS}%aI${FS}%s${RS}`;
+const LOG_FMT = `%H${FS}%an${FS}%ae${FS}%ad${FS}%s${RS}`;
 
 /**
  * revision 不得以 '-' 开头，命令另用 --end-of-options（Git >= 2.24）终止选项解析。
@@ -308,7 +308,7 @@ export class WorkspaceGit {
   log(opts?: { path?: string; limit?: number }): CommitInfo[] {
     this.ensureRepo();
     if (!this.available() || !this.isRepo()) return [];
-    const args = ['log', `--pretty=format:${LOG_FMT}`, `-n${opts?.limit ?? 50}`];
+    const args = ['log', '--date=iso-strict-local', `--pretty=format:${LOG_FMT}`, `-n${opts?.limit ?? 50}`];
     if (opts?.path) args.push('--', opts.path);
     let out = '';
     try { out = this.run(args); } catch { return []; }
@@ -324,7 +324,7 @@ export class WorkspaceGit {
     const args = [
       // Git 配置选项必须位于子命令之前。
       '-c', 'core.quotepath=false',
-      'log', `--pretty=format:${RS}%H${FS}%an${FS}%ae${FS}%aI${FS}%s`,
+      'log', '--date=iso-strict-local', `--pretty=format:${RS}%H${FS}%an${FS}%ae${FS}%ad${FS}%s`,
       '--numstat', `-n${opts?.limit ?? 20}`,
     ];
     if (opts?.path) args.push('--', opts.path);
@@ -382,7 +382,7 @@ export class WorkspaceGit {
     this.ensureRepo();
     if (!this.available() || !this.isRepo()) throw new Error('git 不可用');
     const args = [
-      'show', '--no-color', '--pretty=format:%H %an %aI%n%s%n',
+      'show', '--no-color', '--date=iso-strict-local', '--pretty=format:%H %an %ad%n%s%n',
       '--end-of-options', assertRevision(hash),
     ];
     if (opts?.path) args.push('--', opts.path);
