@@ -5,9 +5,10 @@ services:
     restart: unless-stopped
     ports:
       # 默认仅绑定宿主机 127.0.0.1，避免直接把 WebUI 和脚本推送接口暴露到公网
+      # 如服务器已运行旧版 qqbot 占用了 17788，只需在 .env 里改 QQBOT_PORT=17798 即可避开冲突
       # 本地访问 WebUI 推荐用 SSH 隧道：ssh -L 17788:127.0.0.1:17788 root@你的服务器IP
-      - "127.0.0.1:17788:17788"
-      - "127.0.0.1:17789:17789"
+      - "127.0.0.1:${QQBOT_PORT:-17788}:17788"
+      - "127.0.0.1:${QQ_PUSH_PORT:-17789}:17789"
     volumes:
       - ./data:/data
     env_file:
