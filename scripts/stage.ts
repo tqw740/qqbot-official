@@ -1,6 +1,6 @@
 /**
- * Builds `build/cortico/` from `vendor/cortico/` with only the `console` World and
- * `cormini` Persona needed by qqbot-official, plus Cortico's compiled WebUI assets.
+ * Builds `build/cortico/` from `vendor/cortico/` with the `console` and `websearch` Worlds
+ * and `cormini` Persona needed by qqbot-official, plus Cortico's compiled WebUI assets.
  * The legacy OneBot `src/worlds/qq` is dropped because qqbot-official provides its own
  * QQ Open Platform API v2 World under `src/qq-official/`.
  */
@@ -23,7 +23,7 @@ const DROP = new Set([
   'runtime', 'templates', 'patches', 'scripts', 'bin', 'CortiV-DataAnalysis', 'assets',
   'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.json', 'tsconfig.web.json', 'vitest.config.ts', 'start.bat', 'start.sh',
   'AGENTS.md', 'CLAUDE.md', 'CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'SECURITY.md', '.env', '.gitignore', '.gitattributes',
-  'src/worlds/qq', 'src/worlds/minecraft', 'src/worlds/bilibili', 'src/worlds/websearch', 'src/worlds/webui-fixture',
+  'src/worlds/qq', 'src/worlds/minecraft', 'src/worlds/bilibili', 'src/worlds/webui-fixture',
   'src/providers/llamacpp',
   'bots/corti-soulmate', 'bots/cortiv',
 ]);

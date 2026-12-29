@@ -1,8 +1,8 @@
 /**
  * Standalone QQ Official Bot Core process:
  * - Cormini Persona wrapped with `coopanionPersona` (`PARTNER.md`, `MEMORY_NOTE`, git history)
- * - `console` WebUI + `qq` Official Bot World (API v2 WebSocket gateway, in-memory group context buffer,
- *   local rich-media upload, and authenticated script push HTTP API)
+ * - `console` WebUI, `qq` Official Bot World (API v2 WebSocket gateway, in-memory group context buffer,
+ *   local rich-media upload, and authenticated script push HTTP API), and `websearch` (DeepSeek / Brave)
  * - `cortico-provider-coo` model presets + ChatGPT sign-in + extension providers
  */
 import { join } from 'node:path';
@@ -18,6 +18,8 @@ import { deploymentRoot, providersRoot, repoRoot } from 'cortico/paths.ts';
 import { providerModules, registerProviderModules } from 'cortico/providers/registry.ts';
 import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
+import type { WebSearchConfigSection } from 'cortico/worlds/websearch/config.ts';
+import { WEBSEARCH } from 'cortico/worlds/websearch/definition.ts';
 import COO, { CHATGPT_PROVIDER } from 'cortico-provider-coo';
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
 import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/persona/config.ts';
@@ -70,11 +72,15 @@ export async function main(): Promise<void> {
 
   const deployDir = join(home, DEPLOYMENT);
   const QQ_OFFICIAL = qqOfficialDefinition({ language });
+  const WEBSEARCH_OFFICIAL: WorldDefinition<WebSearchConfigSection> = {
+    ...WEBSEARCH,
+    defaults: () => ({ ...WEBSEARCH.defaults(), provider: 'deepseek' }),
+  };
 
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig> = {
     ...base.definition,
-    declares: [CONSOLE.id, QQ_OFFICIAL.id],
+    declares: [CONSOLE.id, QQ_OFFICIAL.id, WEBSEARCH_OFFICIAL.id],
     defaults: () => ({
       ...base.definition.defaults(),
       displayName: DISPLAY_NAME,
@@ -106,7 +112,7 @@ export async function main(): Promise<void> {
     },
   };
 
-  const bundled = [CONSOLE, QQ_OFFICIAL] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, QQ_OFFICIAL, WEBSEARCH_OFFICIAL] as WorldDefinition<WorldSection>[];
   const extensions = await loadExtensions(repoRoot(), {
     reserved: bundled.map((w) => w.id),
     reservedProviders: [...providerModules.map((m) => m.id), COO.id, CHATGPT_PROVIDER.id],

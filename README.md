@@ -14,6 +14,7 @@
 - **AI 被动回复 + 脚本主动推送分离**：
   - 默认 `aiProactive: false`：AI 只能在收到用户消息后 60 分钟内被动回复，不会无故在群里冒泡；
   - 内置轻量鉴权 HTTP 接口（默认 `127.0.0.1:17789`），供定时脚本 / cron / Spring Boot 后端直接发送主动消息（**完全绕过 AI 大模型，零 Token 消耗**）。
+- **内置联网搜索（WebSearch）**：默认挂载 Cortico 内置网页搜索模块（默认 `DeepSeek Search`，也可在 WebUI 切换 `Brave Search`），国内服务器直连可用，支持在 WebUI 面板填写密钥与一键测试。
 - **精简干净**：移除了 OneBot、QQ 空间（QZone）和 TTS 语音合成；完整保留 `Cormini` 人设记忆（`CONSTITUTION.md` / `PARTNER.md`）、`cortico-provider-coo` 多模型供应商与 WebUI 管理面板。
 
 ---
@@ -54,6 +55,7 @@ ssh -L 17788:127.0.0.1:17788 root@你的服务器IP
 随后在本地浏览器打开 `http://127.0.0.1:17788/`，可在线调整：
 - 群/私聊 OpenID 白名单；
 - 群聊内存上下文条数（0～100）、时间窗（1～180 分钟）、最多带图数；
+- 联网搜索（`WebSearch`）：默认 `DeepSeek`，填入 DeepSeek API Key 点「测试」即可让机器人联网搜索；
 - 模型 API Key、人设提示词（`CONSTITUTION.md`、`worlds.qq.envPrompt`）；
 - 查看/一键清空群聊内存上下文缓冲。
 
