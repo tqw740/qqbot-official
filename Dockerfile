@@ -9,6 +9,7 @@ COPY packages/cortico-provider-coo/package.json ./packages/cortico-provider-coo/
 
 RUN pnpm install --frozen-lockfile
 
+COPY tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
 COPY packages ./packages

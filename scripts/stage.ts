@@ -38,7 +38,10 @@ cpSync(VENDOR, OUT, {
     return rel === '' || !DROP.has(rel);
   },
 });
-writeFileSync(join(OUT, 'package.json'), JSON.stringify({ name: 'cortico', private: true, type: 'module' }, null, 2));
+writeFileSync(
+  join(OUT, 'package.json'),
+  JSON.stringify({ name: 'cortico', private: true, type: 'module', exports: { './*': './src/*' } }, null, 2),
+);
 console.log(`staged Cortico in ${Date.now() - t0} ms`);
 
 const { buildWeb } = await import(pathToFileURL(join(VENDOR, 'scripts', 'build-web.ts')).href) as { buildWeb(root: string): Promise<unknown> };
