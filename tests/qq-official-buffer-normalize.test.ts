@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import { GroupMemoryBuffer } from '../src/qq-official/group-buffer.ts';
+import {
+  buildTextPayload,
+  renderC2CMessage,
+  renderGroupMessage,
+} from '../src/qq-official/normalize.ts';
+
+describe('GroupMemoryBuffer', () => {
+  it('keeps configurable larger context window, drops expired items, and selects latest non-GIF images', () => {
+    let limits = { maxMessages: 25, windowMinutes: 30, maxImages: 2 };
+    const buffer = new GroupMemoryBuffer(() => limits);
+    const baseMs = Date.parse('2026-12-29T10:00:00+08:00');
+
+    // Old message outside 30-min window
+    buffer.push('G1', { msgId: 'old', timestampMs: baseMs - 40 * 60_000, line: 'old msg', images: [] }, baseMs);
+
+    // Push 30 fresh messages (> cap of 25)
+    for (let i = 1; i <= 30; i++) {
+      buffer.push(
+        'G1',
+        {
+          msgId: `m-${i}`,
+          timestampMs: baseMs + i * 1000,
+          line: `msg ${i}`,
+          images: i === 28
+            ? [{ url: 'https://img/28.png', isGif: false }]
+            : i === 29
+              ? [{ url: 'https://img/29.gif', isGif: true }]
+              : i === 30
+                ? [{ url: 'https://img/30.jpg', isGif: false }]
+                : [],
+        },
+        baseMs + i * 1000,
+      );
+    }
+
+    expect(buffer.stats(baseMs + 31_000)).toEqual({ groups: 1, messages: 25 });
+
+    // Consume excluding m-30 (simulating @ message overlap)
+    const consumed = buffer.consume('G1', baseMs + 31_000, 'm-30');
+    expect(consumed.lines).toHaveLength(24);
+    expect(consumed.lines[0]).toBe('msg 6');
+    expect(consumed.lines.at(-1)).toBe('msg 29');
+    expect(consumed.imageUrls).toEqual(['https://img/28.png']);
+
+    // Buffer cleared after consumption
+    expect(buffer.stats(baseMs + 31_000)).toEqual({ groups: 0, messages: 0 });
+
+    // Increasing limit dynamically works
+    limits = { maxMessages: 40, windowMinutes: 60, maxImages: 3 };
+    for (let i = 1; i <= 35; i++) {
+      buffer.push('G1', { msgId: `x-${i}`, timestampMs: baseMs + i * 1000, line: `x ${i}`, images: [] }, baseMs + i * 1000);
+    }
+    expect(buffer.consume('G1', baseMs + 40_000).lines).toHaveLength(35);
+  });
+});
+
+describe('normalize (QQ Official API v2)', () => {
+  it('renders C2C messages with quote elements, voice ASR transcript, and images', () => {
+    const rendered = renderC2CMessage(
+      {
+        id: 'ROBOT1.0_c1',
+        author: { user_openid: 'USER_OPENID_1', username: '阿明' },
+        content: '刚那条语音听到了吗',
+        message_type: 103,
+        timestamp: '2026-12-29T10:15:00+08:00',
+        msg_elements: [
+          { msg_idx: 'REFIDX_1', message_type: 103, content: '上次说好周末去吃火锅' },
+        ],
+        attachments: [
+          { content_type: 'voice', asr_refer_text: '晚上七点老地方见' },
+          { content_type: 'image/png', url: 'https://cdn.qq.com/a.png', filename: 'a.png' },
+        ],
+      },
+      { timezone: 'Asia/Shanghai', convLabel: '私聊', shortId: 7, canUseImages: true },
+    );
+
+    expect(rendered.text).toContain('#7 [私聊 10:15] 阿明(USER_OPENID_1):');
+    expect(rendered.text).toContain('[引用内容: 上次说好周末去吃火锅]');
+    expect(rendered.text).toContain('[语音转写: 晚上七点老地方见]');
+    expect(rendered.images).toEqual([{ url: 'https://cdn.qq.com/a.png', isGif: false }]);
+  });
+
+  it('renders group messages with mention replacement, nudge, and markdown @ formatting', () => {
+    const rendered = renderGroupMessage(
+      {
+        id: 'ROBOT1.0_g1',
+        group_openid: 'GRP_1',
+        author: { member_openid: 'MEM_A', member_nickname: '小红' },
+        content: '<@MEM_B> 帮我问问机器人',
+        timestamp: '2026-12-29T11:00:00+08:00',
+        mentions: [
+          { member_openid: 'MEM_B', member_nickname: '小刚', is_you: false },
+          { member_openid: 'BOT_OID', username: 'Coo', is_you: true },
+        ],
+      },
+      false,
+      { timezone: 'Asia/Shanghai', convLabel: '群「摸鱼群」', shortId: 9, selfName: 'Coo', canUseImages: true },
+    );
+
+    expect(rendered.mentionedSelf).toBe(true);
+    expect(rendered.text).toContain('@小刚(MEM_B)');
+
+    const plainPayload = buildTextPayload({ kind: 'group', text: '收到啦 😅', msgId: 'M1', msgSeq: 1 });
+    expect(plainPayload).toEqual({ msg_type: 0, content: '收到啦 😅', msg_id: 'M1', msg_seq: 1 });
+
+    const atPayload = buildTextPayload({
+      kind: 'group',
+      text: '叫我干嘛',
+      at: ['MEM_A'],
+      msgId: 'M1',
+      msgSeq: 2,
+      refIdx: 'REFIDX_9',
+    });
+    expect(atPayload).toEqual({
+      msg_type: 2,
+      markdown: { content: '<qqbot-at-user id="MEM_A" /> 叫我干嘛' },
+      msg_id: 'M1',
+      msg_seq: 2,
+      message_reference: { message_id: 'REFIDX_9' },
+    });
+  });
+});

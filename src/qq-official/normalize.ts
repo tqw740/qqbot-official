@@ -1,0 +1,382 @@
+/**
+ * Normalization between QQ Open Platform API v2 payloads and plain text for the LLM.
+ * Pure functions for easy unit testing.
+ */
+import { shortTime } from 'cortico/core/util.ts';
+import type { BufferedImageRef } from './group-buffer.ts';
+import type {
+  ArkData,
+  C2CMessageEvent,
+  GroupMessageEvent,
+  MessageAttachment,
+  MsgElement,
+  SendMessagePayload,
+} from './types.ts';
+
+export interface RenderIncomingOptions {
+  timezone: string;
+  convLabel: string;
+  shortId?: number;
+  selfName?: string;
+  nameOf?: (openId: string) => string | undefined;
+  /** Whether the active model accepts image blobs directly. */
+  canUseImages: boolean;
+}
+
+export interface RenderedOfficialIncoming {
+  text: string;
+  body: string;
+  senderId: string;
+  senderName: string;
+  timestampMs: number;
+  images: BufferedImageRef[];
+  mentionedSelf: boolean;
+}
+
+const IMAGE_MIME_RE = /^image\//i;
+const GIF_RE = /image\/gif|\.gif(\?|#|$)/i;
+const MENTION_TAG_RE = /<@([A-Za-z0-9_-]+)>/g;
+const INLINE_AT_RE = /<at\s+(?:id|openid|qq)="([A-Za-z0-9_-]+|all)"\s*\/>/gi;
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+export function shortOpenId(id: string): string {
+  return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
+}
+
+export function looksLikeGifAttachment(att: MessageAttachment): boolean {
+  return GIF_RE.test(att.content_type ?? '') || GIF_RE.test(att.filename ?? '') || GIF_RE.test(att.url ?? '');
+}
+
+export function isImageAttachment(att: MessageAttachment): boolean {
+  if (att.content_type && IMAGE_MIME_RE.test(att.content_type)) return true;
+  const nameOrUrl = `${att.filename ?? ''} ${att.url ?? ''}`;
+  return /\.(png|jpe?g|gif|webp|bmp)(\?|#|\s|$)/i.test(nameOrUrl);
+}
+
+export function renderArkData(ark: ArkData | undefined): { text: string; previewUrl?: string } {
+  if (!ark) return { text: '' };
+  const fields = ark.fields ?? {};
+  const source = isNonEmptyString(fields.source)
+    ? fields.source.trim()
+    : (isNonEmptyString(fields.tag) ? fields.tag.trim() : undefined);
+  const title = isNonEmptyString(fields.title)
+    ? fields.title.trim()
+    : (isNonEmptyString(fields.desc) ? fields.desc.trim() : undefined);
+  const jumpUrl = isNonEmptyString(fields.jump_url) ? fields.jump_url.trim() : undefined;
+  const preview = isNonEmptyString(fields.preview) ? fields.preview.trim() : undefined;
+  const previewUrl = preview
+    ? (preview.startsWith('//') ? `https:${preview}` : /^https?:\/\//i.test(preview) ? preview : undefined)
+    : undefined;
+
+  const parts: string[] = [];
+  if (ark.ark_name) parts.push(`类型:${ark.ark_name}`);
+  if (source) parts.push(`来源:${source}`);
+  if (title) parts.push(`标题:${title}`);
+  else if (isNonEmptyString(ark.prompt)) parts.push(ark.prompt.trim());
+  if (jumpUrl) parts.push(`链接:${jumpUrl}`);
+
+  const text = parts.length > 0
+    ? `[卡片 ${parts.join(' ')}]`
+    : (isNonEmptyString(ark.prompt) ? `[卡片:${ark.prompt.trim()}]` : '[卡片消息]');
+  return { text, previewUrl };
+}
+
+function renderAttachments(
+  attachments: MessageAttachment[] | undefined,
+  canUseImages: boolean,
+  collectedImages: BufferedImageRef[],
+): string[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const out: string[] = [];
+  for (const att of attachments) {
+    const ct = (att.content_type ?? '').toLowerCase();
+    if (isImageAttachment(att)) {
+      const isGif = looksLikeGifAttachment(att);
+      if (att.url) collectedImages.push({ url: att.url, isGif });
+      out.push(isGif ? '[图片(GIF)]' : (canUseImages && att.url ? '[图片]' : '[图片]'));
+      continue;
+    }
+    if (ct === 'voice' || ct.startsWith('audio/')) {
+      if (isNonEmptyString(att.asr_refer_text)) {
+        out.push(`[语音转写: ${att.asr_refer_text.trim()}]`);
+      } else {
+        out.push('[语音]');
+      }
+      continue;
+    }
+    if (ct.startsWith('video/')) {
+      out.push(att.filename ? `[视频: ${att.filename}]` : '[视频]');
+      continue;
+    }
+    out.push(att.filename ? `[文件: ${att.filename}]` : `[附件${ct ? `:${ct}` : ''}]`);
+  }
+  return out;
+}
+
+function renderMsgElement(
+  el: MsgElement,
+  canUseImages: boolean,
+  collectedImages: BufferedImageRef[],
+  depth = 0,
+): string {
+  if (depth > 3) return '';
+  const bits: string[] = [];
+  if (isNonEmptyString(el.content)) {
+    bits.push(el.content.trim());
+  }
+  if (el.ark_data) {
+    const ark = renderArkData(el.ark_data);
+    if (ark.text) bits.push(ark.text);
+  }
+  const attTexts = renderAttachments(el.attachments, canUseImages, collectedImages);
+  bits.push(...attTexts);
+  if (Array.isArray(el.msg_elements) && el.msg_elements.length > 0) {
+    for (const child of el.msg_elements) {
+      const rendered = renderMsgElement(child, canUseImages, collectedImages, depth + 1);
+      if (rendered) bits.push(rendered);
+    }
+  }
+  const body = bits.filter(Boolean).join(' ').trim();
+  if (!body) return '';
+  if (el.message_type === 103) return `[引用内容: ${body}]`;
+  if (el.message_type === 102) return `[聊天记录: ${body}]`;
+  return body;
+}
+
+function replaceGroupMentions(
+  content: string,
+  ev: GroupMessageEvent,
+  selfName: string,
+  nameOf?: (openId: string) => string | undefined,
+): string {
+  const mentionMap = new Map<string, { label: string; isYou: boolean }>();
+  for (const m of ev.mentions ?? []) {
+    const oid = m.member_openid || m.id;
+    if (!oid) continue;
+    const name = m.member_nickname || m.username || nameOf?.(oid) || shortOpenId(oid);
+    mentionMap.set(oid, { label: m.is_you ? `${selfName}(你)` : `${name}(${oid})`, isYou: !!m.is_you });
+  }
+  return content.replace(MENTION_TAG_RE, (_full, id: string) => {
+    if (id.toLowerCase() === 'all') return '@全体成员';
+    const hit = mentionMap.get(id);
+    if (hit) return `@${hit.label}`;
+    const known = nameOf?.(id);
+    return known ? `@${known}(${id})` : `@${id}`;
+  });
+}
+
+function parseTimestampMs(raw: string | undefined): number {
+  if (!raw) return Date.now();
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : Date.now();
+}
+
+export function renderC2CMessage(
+  ev: C2CMessageEvent,
+  opts: RenderIncomingOptions,
+): RenderedOfficialIncoming {
+  const senderId = ev.author?.user_openid || ev.author?.id || 'unknown';
+  const senderName = ev.author?.username?.trim() || opts.nameOf?.(senderId) || shortOpenId(senderId);
+  const timestampMs = parseTimestampMs(ev.timestamp);
+  const images: BufferedImageRef[] = [];
+  const parts: string[] = [];
+
+  if (Array.isArray(ev.msg_elements) && ev.msg_elements.length > 0) {
+    for (const el of ev.msg_elements) {
+      const rendered = renderMsgElement(el, opts.canUseImages, images);
+      if (rendered) parts.push(rendered);
+    }
+  }
+
+  if (ev.message_type === 3 && ev.ark_data) {
+    const ark = renderArkData(ev.ark_data);
+    if (ark.text) parts.push(ark.text);
+    if (ark.previewUrl) images.push({ url: ark.previewUrl, isGif: false });
+  } else if (isNonEmptyString(ev.content)) {
+    parts.push(ev.content.trim());
+  }
+
+  parts.push(...renderAttachments(ev.attachments, opts.canUseImages, images));
+
+  const body = parts.filter(Boolean).join(' ').trim() || '(空消息)';
+  const idTag = opts.shortId !== undefined ? `#${opts.shortId} ` : '';
+  const when = new Date(timestampMs);
+  const text = `${idTag}[${opts.convLabel} ${shortTime(opts.timezone, when)}] ${senderName}(${senderId}): ${body}`;
+
+  return {
+    text,
+    body,
+    senderId,
+    senderName,
+    timestampMs,
+    images,
+    mentionedSelf: true,
+  };
+}
+
+export function renderGroupMessage(
+  ev: GroupMessageEvent,
+  isAtEvent: boolean,
+  opts: RenderIncomingOptions,
+): RenderedOfficialIncoming {
+  const selfName = opts.selfName || '你';
+  const senderId = ev.author?.member_openid || ev.author?.id || 'unknown';
+  const senderName = ev.author?.member_nickname?.trim()
+    || ev.author?.username?.trim()
+    || opts.nameOf?.(senderId)
+    || shortOpenId(senderId);
+  const timestampMs = parseTimestampMs(ev.timestamp);
+  const images: BufferedImageRef[] = [];
+  const parts: string[] = [];
+
+  const nudgeToYou = ev.message_type === 104 && !!ev.nudge?.to?.is_you;
+  const mentionedSelf = isAtEvent
+    || nudgeToYou
+    || (ev.mentions ?? []).some((m) => !!m.is_you);
+
+  if (ev.message_type === 104 && ev.nudge) {
+    const fromName = ev.nudge.from?.member_nickname || ev.nudge.from?.username || senderName;
+    const toLabel = ev.nudge.to?.is_you
+      ? `${selfName}(你)`
+      : (ev.nudge.to?.member_nickname || ev.nudge.to?.username || '某人');
+    const action = ev.nudge.action || '戳了戳';
+    parts.push(`[${fromName}${action}${toLabel}]`);
+  } else {
+    if (Array.isArray(ev.msg_elements) && ev.msg_elements.length > 0) {
+      for (const el of ev.msg_elements) {
+        const rendered = renderMsgElement(el, opts.canUseImages, images);
+        if (rendered) parts.push(rendered);
+      }
+    }
+
+    if (ev.message_type === 3 && ev.ark_data) {
+      const ark = renderArkData(ev.ark_data);
+      if (ark.text) parts.push(ark.text);
+      if (ark.previewUrl) images.push({ url: ark.previewUrl, isGif: false });
+    } else if (isNonEmptyString(ev.content)) {
+      const replaced = replaceGroupMentions(ev.content.trim(), ev, selfName, opts.nameOf);
+      if (isAtEvent && !replaced.includes(`@${selfName}(你)`)) {
+        parts.push(`@${selfName}(你)`);
+      }
+      parts.push(replaced);
+    } else if (isAtEvent) {
+      parts.push(`@${selfName}(你)`);
+    }
+
+    parts.push(...renderAttachments(ev.attachments, opts.canUseImages, images));
+  }
+
+  const body = parts.filter(Boolean).join(' ').trim() || '(空消息)';
+  const idTag = opts.shortId !== undefined ? `#${opts.shortId} ` : '';
+  const when = new Date(timestampMs);
+  const text = `${idTag}[${opts.convLabel} ${shortTime(opts.timezone, when)}] ${senderName}(${senderId}): ${body}`;
+
+  return {
+    text,
+    body,
+    senderId,
+    senderName,
+    timestampMs,
+    images,
+    mentionedSelf,
+  };
+}
+
+export interface OfficialTextMessageInput {
+  kind: 'group' | 'private';
+  text: string;
+  at?: string[];
+  markdown?: boolean;
+  msgId?: string;
+  msgSeq?: number;
+  refIdx?: string;
+}
+
+/** Parses and validates the `at` argument (member OpenIDs or `"all"`). */
+export function parseAtOpenIds(raw: unknown): { ids: string[] } | { error: string } {
+  if (raw === undefined || raw === null) return { ids: [] };
+  const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : null);
+  if (!list) return { error: 'at must be an array of member OpenIDs (or "all")' };
+  const ids: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') return { error: 'at must contain strings of member OpenIDs (or "all")' };
+    const cleaned = item.trim().replace(/^@/, '');
+    if (!cleaned) continue;
+    if (cleaned.toLowerCase() === 'all') {
+      ids.push('all');
+    } else if (/^[A-Za-z0-9_-]{4,128}$/.test(cleaned)) {
+      ids.push(cleaned);
+    } else {
+      return { error: `invalid at target "${item}": pass a member OpenID from the message or "all"` };
+    }
+  }
+  return { ids };
+}
+
+/**
+ * Builds an outgoing QQ Open Platform text / markdown payload.
+ * In group chats, `<qqbot-at-user id="..." />` requires `msg_type=2` (Markdown).
+ */
+export function buildTextPayload(input: OfficialTextMessageInput): SendMessagePayload {
+  let usesUserAtTag = false;
+  const prefixTokens: string[] = [];
+
+  if (input.kind === 'group' && input.at?.length) {
+    for (const id of input.at) {
+      if (id === 'all') {
+        prefixTokens.push('<qqbot-at-everyone />');
+      } else {
+        usesUserAtTag = true;
+        prefixTokens.push(`<qqbot-at-user id="${id}" />`);
+      }
+    }
+  }
+
+  let body = input.text.trim();
+  if (input.kind === 'group') {
+    body = body.replace(INLINE_AT_RE, (_full, id: string) => {
+      if (id.toLowerCase() === 'all') return '<qqbot-at-everyone />';
+      usesUserAtTag = true;
+      return `<qqbot-at-user id="${id}" />`;
+    });
+  }
+
+  const combined = [...prefixTokens, body].filter(Boolean).join(' ').trim();
+  const useMarkdown = !!input.markdown || usesUserAtTag;
+
+  const payload: SendMessagePayload = useMarkdown
+    ? { msg_type: 2, markdown: { content: combined } }
+    : { msg_type: 0, content: combined };
+
+  if (input.msgId) {
+    payload.msg_id = input.msgId;
+    payload.msg_seq = input.msgSeq ?? 1;
+  }
+  if (input.refIdx) {
+    payload.message_reference = { message_id: input.refIdx };
+  }
+  return payload;
+}
+
+export function buildMediaPayload(input: {
+  fileInfo: string;
+  msgId?: string;
+  msgSeq?: number;
+  refIdx?: string;
+}): SendMessagePayload {
+  const payload: SendMessagePayload = {
+    msg_type: 7,
+    media: { file_info: input.fileInfo },
+  };
+  if (input.msgId) {
+    payload.msg_id = input.msgId;
+    payload.msg_seq = input.msgSeq ?? 1;
+  }
+  if (input.refIdx) {
+    payload.message_reference = { message_id: input.refIdx };
+  }
+  return payload;
+}

@@ -1,0 +1,22 @@
+services:
+  qqbot-official:
+    build: .
+    container_name: qqbot-official
+    restart: unless-stopped
+    ports:
+      # 默认仅绑定宿主机 127.0.0.1，避免直接把 WebUI 和脚本推送接口暴露到公网
+      # 本地访问 WebUI 推荐用 SSH 隧道：ssh -L 17788:127.0.0.1:17788 root@你的服务器IP
+      - "127.0.0.1:17788:17788"
+      - "127.0.0.1:17789:17789"
+    volumes:
+      - ./data:/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      QQBOT_HOST: "0.0.0.0"
+      QQBOT_PORT: "17788"
+      QQ_PUSH_HOST: "0.0.0.0"
+      QQ_PUSH_PORT: "17789"
+      NODE_OPTIONS: "--max-old-space-size=512"
+    mem_limit: 768m
