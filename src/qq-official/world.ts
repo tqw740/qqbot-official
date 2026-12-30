@@ -10,6 +10,8 @@
  * - Default `aiProactive: false` keeps AI restricted to passive replies; proactive messaging
  *   is served by an authenticated lightweight HTTP push API (`PushHttpServer`) for scripts
  */
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   BlobInput,
@@ -24,7 +26,7 @@ import type {
 } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { nullLogger, nowIso, shortTime, SYSTEM_TIMEZONE } from 'cortico/core/util.ts';
-import { describeTools, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
+import { describeTools, type DeepPartial, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import {
   DEFAULT_API_BASE_URL,
   formatFriendlyApiError,
@@ -42,7 +44,12 @@ import {
 import {
   buildMediaPayload,
   buildTextPayload,
+  extractSpokenGroupText,
+  formatMemberAliases,
+  matchesAnyAlias,
+  parseAliasList,
   parseAtOpenIds,
+  parseMemberAliases,
   renderC2CMessage,
   renderGroupMessage,
   shortOpenId,
@@ -68,9 +75,40 @@ const ENV_PROMPT_FILE = fileURLToPath(new URL('../qq-official-env-prompt.md', im
 /** Passive reply window is 60 min on QQ Open Platform; keep a 2-minute safety margin. */
 const PASSIVE_WINDOW_MS = 58 * 60_000;
 const C2C_PASSIVE_MAX_REPLIES = 4;
-const QQ_SEND_DELAY_MIN_MS = 2500;
-const QQ_SEND_DELAY_MAX_MS = 4500;
+const MAX_BURST_MESSAGES = 3;
+const SAME_SENDER_AT_BURST_MS = 8_000;
+const MAX_UNMENTIONED_FOLLOWUPS = 2;
+const NAME_WAKE_COOLDOWN_MS = 15_000;
 const MAX_TRACKED_GROUP_MSG_IDS = 4096;
+const MAX_PROMPT_STICKERS = 60;
+const STICKER_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const VALID_OPENID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+
+export interface TypingStepHint {
+  kind: 'text' | 'image';
+  text?: string;
+}
+
+/** Computes a human-like typing pause before sending each bubble (short replies snap quickly, longer text pauses naturally). */
+export function computeTypingDelayMs(
+  step: TypingStepHint,
+  stepIndex: number,
+  random: () => number = Math.random,
+): number {
+  const r = Math.min(1, Math.max(0, random()));
+  if (step.kind === 'image') {
+    return stepIndex === 0
+      ? Math.round(700 + r * 700)
+      : Math.round(500 + r * 600);
+  }
+  const len = (step.text ?? '').trim().length;
+  if (stepIndex === 0) {
+    const base = 500 + Math.min(len, 45) * 45 + r * 500;
+    return Math.round(Math.min(3000, Math.max(600, base)));
+  }
+  const base = 450 + Math.min(len, 35) * 38 + r * 450;
+  return Math.round(Math.min(2000, Math.max(550, base)));
+}
 
 export interface QQOfficialConfigSection extends WorldSection {
   appId: string;
@@ -89,6 +127,14 @@ export interface QQOfficialConfigSection extends WorldSection {
   groupContextWindowMinutes: number;
   /** Max non-GIF images downloaded from buffered group context when @-mentioned. */
   groupContextMaxImages: number;
+  /** Sticky follow-up window (seconds) after the bot replies in a group; 0 disables unmentioned follow-up wakes. */
+  groupFollowupSeconds: number;
+  /** Wake the bot on non-@ group messages that mention its username or configured aliases. */
+  groupWakeOnName: boolean;
+  /** Comma/newline separated aliases/nicknames that can wake the bot in groups (e.g. "小酷, 狗子"). */
+  botAliases: string;
+  /** Line-separated `OpenID=昵称` remarks so the bot knows who is who even when QQ API omits nicknames. */
+  memberAliases: string;
   /**
    * When false (default), the AI can only send passive replies within 60 min of a user message.
    * Proactive pushes are handled exclusively by the authenticated script HTTP push API.
@@ -116,6 +162,10 @@ export const QQ_OFFICIAL_DEFAULTS: QQOfficialConfigSection = {
   groupContextMaxMessages: 25,
   groupContextWindowMinutes: 30,
   groupContextMaxImages: 3,
+  groupFollowupSeconds: 90,
+  groupWakeOnName: true,
+  botAliases: '',
+  memberAliases: '',
   aiProactive: false,
   groupPassiveReplyLimit: 5,
   pushEnabled: true,
@@ -151,18 +201,21 @@ interface KnownConvInfo {
 
 export interface QQOfficialWorldDeps {
   timezone?: string;
+  botName?: string;
   language?: () => Language;
   client?: QQOfficialClient;
   gateway?: QQOfficialGateway;
   downloadImage?: typeof downloadImageBytes;
-  pauseMs?: number | (() => number);
+  pauseMs?: number | ((step: TypingStepHint, stepIndex: number) => number);
   now?: () => number;
+  stickersDir?: string;
+  persist?: (patch: DeepPartial<QQOfficialConfigSection>) => void;
 }
 
 const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq_send',
   description:
-    'Send a QQ message immediately via QQ Official Bot API. Prefer "text" for a single short message; use "messages" (at most 2 short strings) only when a quick second follow-up line is genuinely needed.',
+    'Send a QQ message immediately via QQ Official Bot API. Prefer "text" for a single short message; use "messages" (at most 3 short strings) only when splitting a quick punchline/follow-up, or pass only "image" for a sticker-only reaction.',
   tags: ['speak'],
   barrierAfter: false,
   parameters: {
@@ -182,7 +235,7 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
         type: 'array',
         items: { type: 'string' },
         description:
-          'Optional. 1-2 short text messages sent in sequence when splitting a quick follow-up; reply_to, at, and image apply to the first.',
+          'Optional. 1-3 short text messages sent in sequence when splitting a quick reaction + follow-up; reply_to, at, and image apply to the first.',
       },
       at: {
         type: 'array',
@@ -192,7 +245,7 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
       },
       image: {
         type: 'string',
-        description: 'Optional. An image handle (log: or mem:) to send. Sent as a separate rich-media message if text is also given.',
+        description: 'Optional. An image handle (log: or mem:) to send. Can be sent alone as a sticker-only reply, or after text as a second message.',
       },
       reply_to: {
         type: 'string',
@@ -203,8 +256,30 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+const QQ_SET_ALIAS_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'qq_set_alias',
+  description:
+    'Remember or update a short nickname/alias for a QQ user OpenID (from Name(<openid>)). Stores only the OpenID-to-name mapping (no chat logs) so you can call group members and friends by name naturally.',
+  tags: ['write'],
+  parameters: {
+    type: 'object',
+    properties: {
+      openid: {
+        type: 'string',
+        description: 'The QQ user or group member OpenID.',
+      },
+      name: {
+        type: 'string',
+        description: 'Short nickname/alias (1-24 chars). Pass empty string to remove an existing alias.',
+      },
+    },
+    required: ['openid', 'name'],
+  },
+};
+
 export const QQ_OFFICIAL_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   QQ_SEND_DECL,
+  QQ_SET_ALIAS_DECL,
   ...OFFICIAL_HISTORY_TOOL_DECLS,
 ];
 
@@ -214,10 +289,6 @@ function parseOpenIdSet(raw: string): Set<string> | null {
     .map((s) => s.trim())
     .filter(Boolean);
   return items.length > 0 ? new Set(items) : null;
-}
-
-function randomSendDelayMs(): number {
-  return QQ_SEND_DELAY_MIN_MS + Math.floor(Math.random() * (QQ_SEND_DELAY_MAX_MS - QQ_SEND_DELAY_MIN_MS + 1));
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -322,6 +393,42 @@ function qqOfficialConfigGroup(language: Language): ConfigGroup {
             ? '被 @ 时从内存上下文中按需下载的最近非 GIF 图片上限。'
             : 'Max recent non-GIF images downloaded on demand from buffered group context upon @-mention.',
         },
+        'worlds.qq.groupFollowupSeconds': {
+          type: 'integer',
+          title: zhUi ? '群聊追聊粘性窗口' : 'Group follow-up sticky window',
+          minimum: 0,
+          maximum: 300,
+          multipleOf: 1,
+          'x-suffix': zhUi ? '秒' : 's',
+          'x-hot': true,
+          description: zhUi
+            ? '机器人在群里刚发完言后的这段时间内，群友不用再次 @ 接话也会交由模型判断是否自然接着聊（最多连续 2 次防刷屏）；设为 0 关闭。'
+            : 'Seconds after the bot replies in a group during which non-@ replies are shown to the model (capped at 2 consecutive wakes); 0 disables.',
+        },
+        'worlds.qq.groupWakeOnName': {
+          type: 'boolean',
+          title: zhUi ? '群聊叫名字/外号轻唤醒' : 'Wake on bot name/alias in groups',
+          'x-hot': true,
+          description: zhUi
+            ? '开启群全量消息时，如果群消息里提到了机器人名称或下方配置的外号，即使没 @ 也会交给模型看看是不是在叫自己（无关时自动静默）。'
+            : 'When full-group messages are enabled, wake the model to check non-@ messages mentioning the bot name or configured aliases.',
+        },
+        'worlds.qq.botAliases': {
+          type: 'string',
+          title: zhUi ? '机器人外号/别名' : 'Bot aliases',
+          'x-hot': true,
+          description: zhUi
+            ? '逗号或换行分隔的外号（至少 2 个字，如「小酷, 狗子」），群里喊这些词时可触发轻唤醒。'
+            : 'Comma/newline separated aliases (2+ chars) that can wake the bot in groups.',
+        },
+        'worlds.qq.memberAliases': {
+          type: 'string',
+          title: zhUi ? '群友/好友称呼备注' : 'Member nickname remarks',
+          'x-hot': true,
+          description: zhUi
+            ? '每行一条「OpenID=称呼」（如 6A9F1B...=老王），解决官方 API 缺昵称导致的脸盲；机器人听到自我介绍后也会通过 qq_set_alias 自动补充到这里。'
+            : 'One `OpenID=Nickname` per line so the bot recognizes people even when QQ API omits nicknames.',
+        },
         'worlds.qq.aiProactive': {
           type: 'boolean',
           title: zhUi ? '允许 AI 主动发言' : 'Allow AI proactive messages',
@@ -383,10 +490,13 @@ export class QQOfficialWorld implements World {
 
   private readonly cfg: QQOfficialConfigSection;
   private readonly timezone: string;
+  private readonly botName: string;
   private readonly getLanguage: () => Language;
   private readonly downloadImage: typeof downloadImageBytes;
-  private readonly nextPause: () => number;
+  private readonly nextPause: (step: TypingStepHint, stepIndex: number) => number;
   private readonly now: () => number;
+  private readonly stickersDir?: string;
+  private readonly persist?: (patch: DeepPartial<QQOfficialConfigSection>) => void;
   private readonly injectedClient?: QQOfficialClient;
   private readonly injectedGateway?: QQOfficialGateway;
 
@@ -410,6 +520,13 @@ export class QQOfficialWorld implements World {
   private pendingGroupInfoLookups = new Set<string>();
   private pendingUserInfoLookups = new Set<string>();
 
+  /** Tracks recent explicit @-mentions per (group, sender) so split @text + image bursts stay together. */
+  private recentAtByGroupSender = new Map<string, number>();
+  /** Tracks last bot reply per group for the sticky unmentioned follow-up window. */
+  private lastBotReplyByGroup = new Map<string, { atMs: number; followupWakes: number }>();
+  /** Per-group cooldown for non-@ name/alias wakeups. */
+  private lastNameWakeByGroup = new Map<string, number>();
+
   /** Tracks group message IDs already delivered to the LLM to deduplicate GROUP_AT + GROUP_MESSAGE overlap. */
   private deliveredGroupMsgIds = new Set<string>();
   private msgChain: Promise<void> = Promise.resolve();
@@ -417,11 +534,18 @@ export class QQOfficialWorld implements World {
   constructor(cfg: QQOfficialConfigSection, deps: QQOfficialWorldDeps = {}) {
     this.cfg = cfg;
     this.timezone = deps.timezone ?? SYSTEM_TIMEZONE;
+    this.botName = deps.botName?.trim() || '';
     this.getLanguage = deps.language ?? (() => 'zh');
     this.downloadImage = deps.downloadImage ?? downloadImageBytes;
-    const pause = deps.pauseMs ?? randomSendDelayMs;
-    this.nextPause = () => (typeof pause === 'function' ? pause() : pause);
+    const pause = deps.pauseMs;
+    this.nextPause = pause === undefined
+      ? (step, idx) => computeTypingDelayMs(step, idx)
+      : typeof pause === 'function'
+        ? pause
+        : () => pause;
     this.now = deps.now ?? Date.now;
+    this.stickersDir = deps.stickersDir;
+    this.persist = deps.persist;
     this.injectedClient = deps.client;
     this.injectedGateway = deps.gateway;
     this.groupBuffer = new GroupMemoryBuffer(() => ({
@@ -429,6 +553,42 @@ export class QQOfficialWorld implements World {
       windowMinutes: this.cfg.groupContextWindowMinutes,
       maxImages: this.cfg.groupContextMaxImages,
     }));
+  }
+
+  private memberAliasMap(): Map<string, string> {
+    return parseMemberAliases(this.cfg.memberAliases);
+  }
+
+  private aliasOf(openId: string): string | undefined {
+    return this.memberAliasMap().get(openId);
+  }
+
+  private botWakeAliases(): string[] {
+    const combined: string[] = [];
+    const gwName = this.gateway?.botUser?.username?.trim();
+    if (gwName && gwName.length >= 2) combined.push(gwName);
+    if (this.botName && this.botName.length >= 2 && this.botName.toLowerCase() !== gwName?.toLowerCase()) {
+      combined.push(this.botName);
+    }
+    for (const alias of parseAliasList(this.cfg.botAliases)) {
+      if (!combined.some((item) => item.toLowerCase() === alias.toLowerCase())) {
+        combined.push(alias);
+      }
+    }
+    return combined;
+  }
+
+  private listStickers(): string[] {
+    if (!this.stickersDir) return [];
+    try {
+      return readdirSync(this.stickersDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && !entry.name.startsWith('.') && STICKER_EXT_RE.test(entry.name))
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
+        .slice(0, MAX_PROMPT_STICKERS);
+    } catch {
+      return [];
+    }
   }
 
   private resolvedAppId(): string {
@@ -600,6 +760,7 @@ export class QQOfficialWorld implements World {
       timezone: this.timezone,
       convLabel: '私聊',
       shortId,
+      aliasOf: (oid) => this.aliasOf(oid),
       nameOf: (oid) => this.nameByOpenId.get(oid),
       canUseImages: host.modelFacts.accepts('image/png'),
     });
@@ -653,12 +814,13 @@ export class QQOfficialWorld implements World {
     this.rememberGroup(ev.group_openid);
     if (!this.isConvAllowed(conv)) return;
 
-    const selfName = this.gateway?.botUser?.username || '你';
+    const selfName = this.gateway?.botUser?.username || this.botName || '你';
     const convLabel = this.convLabel(conv);
     const preview = renderGroupMessage(ev, isAtEvent, {
       timezone: this.timezone,
       convLabel,
       selfName,
+      aliasOf: (oid) => this.aliasOf(oid),
       nameOf: (oid) => this.nameByOpenId.get(oid),
       canUseImages: host.modelFacts.accepts('image/png'),
     });
@@ -667,9 +829,55 @@ export class QQOfficialWorld implements World {
       this.nameByOpenId.set(preview.senderId, preview.senderName);
     }
 
-    // Non-@ group messages stay strictly in the ephemeral in-memory buffer:
+    const nowMs = this.now();
+    const senderBurstKey = `${ev.group_openid}:${preview.senderId}`;
+    type GroupWakeReason = 'mention' | 'burst' | 'followup' | 'name' | null;
+    let wakeReason: GroupWakeReason = null;
+
+    if (preview.mentionedSelf) {
+      wakeReason = 'mention';
+      if (preview.senderId && preview.senderId !== 'unknown') {
+        this.recentAtByGroupSender.set(senderBurstKey, nowMs);
+        if (this.recentAtByGroupSender.size > 256) {
+          const oldestKey = this.recentAtByGroupSender.keys().next().value;
+          if (oldestKey !== undefined) this.recentAtByGroupSender.delete(oldestKey);
+        }
+      }
+    } else {
+      const lastAtMs = this.recentAtByGroupSender.get(senderBurstKey);
+      if (lastAtMs !== undefined && nowMs - lastAtMs <= SAME_SENDER_AT_BURST_MS) {
+        wakeReason = 'burst';
+      }
+
+      const followupSec = Math.max(0, Math.min(300, Math.floor(this.cfg.groupFollowupSeconds) || 0));
+      if (!wakeReason && followupSec > 0) {
+        const replyState = this.lastBotReplyByGroup.get(ev.group_openid);
+        if (
+          replyState
+          && nowMs - replyState.atMs <= followupSec * 1000
+          && replyState.followupWakes < MAX_UNMENTIONED_FOLLOWUPS
+        ) {
+          replyState.followupWakes++;
+          wakeReason = 'followup';
+        }
+      }
+
+      if (!wakeReason && this.cfg.groupWakeOnName) {
+        const lastNameWake = this.lastNameWakeByGroup.get(ev.group_openid) ?? 0;
+        if (nowMs - lastNameWake >= NAME_WAKE_COOLDOWN_MS) {
+          const candidates = this.botWakeAliases();
+          const spoken = extractSpokenGroupText(ev);
+          if (candidates.length > 0 && matchesAnyAlias(spoken, candidates)) {
+            this.lastNameWakeByGroup.set(ev.group_openid, nowMs);
+            wakeReason = 'name';
+          }
+        }
+      }
+    }
+
+    // Ordinary non-@ group messages stay strictly in the ephemeral in-memory buffer:
     // NEVER persisted to EventStore and NEVER sent to the LLM.
-    if (!preview.mentionedSelf) {
+    if (!wakeReason) {
       this.groupBuffer.push(
         ev.group_openid,
         {
@@ -678,7 +886,7 @@ export class QQOfficialWorld implements World {
           line: preview.text,
           images: preview.images,
         },
-        this.now(),
+        nowMs,
       );
       return;
     }
@@ -691,19 +899,27 @@ export class QQOfficialWorld implements World {
       convLabel,
       shortId,
       selfName,
+      aliasOf: (oid) => this.aliasOf(oid),
       nameOf: (oid) => this.nameByOpenId.get(oid),
       canUseImages: host.modelFacts.accepts('image/png'),
     });
 
-    const context = this.groupBuffer.consume(ev.group_openid, this.now(), ev.id);
-    const fullText = context.lines.length > 0
-      ? [
-          `[群聊近期上下文（共 ${context.lines.length} 条，仅暂存内存供当场参考，不写入长期记忆）]`,
-          ...context.lines,
-          '---',
-          rendered.text,
-        ].join('\n')
-      : rendered.text;
+    const context = this.groupBuffer.consume(ev.group_openid, nowMs, ev.id);
+    const segments: string[] = [];
+    if (context.lines.length > 0) {
+      segments.push(
+        `[群聊近期上下文（共 ${context.lines.length} 条，仅暂存内存供当场参考，不写入长期记忆）]`,
+        ...context.lines,
+        '---',
+      );
+    }
+    segments.push(rendered.text);
+    if (wakeReason === 'followup') {
+      segments.push('[提示：这是你刚在群里发言后不久的后续消息（未直接 @ 你）；如果对方是在接着跟你聊就自然接一句，如果是群友自己聊开了请直接调用 end_turn 保持安静]');
+    } else if (wakeReason === 'name') {
+      segments.push('[提示：这条群消息提到了你的名字或外号（未直接 @ 你）；如果确实在叫你再简短回应，否则直接调用 end_turn 保持安静]');
+    }
+    const fullText = segments.join('\n');
 
     const blobs: BlobInput[] = [];
     if (host.modelFacts.accepts('image/png')) {
@@ -730,10 +946,11 @@ export class QQOfficialWorld implements World {
           sender_name: rendered.senderName,
           conv,
           context_count: context.lines.length,
+          wake_reason: wakeReason,
         },
         ...(blobs.length ? { blobs } : {}),
       },
-      { trigger: 'flush' },
+      { trigger: 'debounce' },
     );
 
     this.recordMessage({
@@ -742,7 +959,7 @@ export class QQOfficialWorld implements World {
       refIdx: readSceneExt(ev.message_scene, 'msg_idx'),
       conv,
       ts: env.ts,
-      receivedAtMs: this.now(),
+      receivedAtMs: nowMs,
       maxReplies: Math.max(1, Math.min(50, Math.floor(this.cfg.groupPassiveReplyLimit) || 5)),
       canPassiveReply: true,
     });
@@ -779,7 +996,10 @@ export class QQOfficialWorld implements World {
     const conv: OfficialConv = { kind: 'group', id: ev.group_openid };
     if (!this.isConvAllowed(conv)) return;
     const oid = ev.member_openid || ev.user_openid || '';
-    const name = ev.member_nickname || ev.username || (oid ? (this.nameByOpenId.get(oid) ?? shortOpenId(oid)) : '某成员');
+    const name = (oid ? this.aliasOf(oid) : undefined)
+      || ev.member_nickname
+      || ev.username
+      || (oid ? (this.nameByOpenId.get(oid) ?? shortOpenId(oid)) : '某成员');
     if (oid && (ev.member_nickname || ev.username)) {
       this.nameByOpenId.set(oid, name);
     }
@@ -1080,9 +1300,10 @@ export class QQOfficialWorld implements World {
     }
     for (const p of this.knownPrivates.values()) {
       if (!this.isConvAllowed({ kind: 'private', id: p.id })) continue;
+      const displayName = this.aliasOf(p.id) || p.name;
       convLines.push(
-        p.name
-          ? `- 私聊 ${p.name}(to="private:${p.id}")`
+        displayName
+          ? `- 私聊 ${displayName}(to="private:${p.id}")`
           : `- 私聊(to="private:${p.id}")`,
       );
     }
@@ -1091,16 +1312,29 @@ export class QQOfficialWorld implements World {
       ? '当前模式：允许主动发送消息与被动回复。'
       : '当前模式：仅允许在收到消息后 60 分钟内被动回复（主动推送由外部脚本负责，不要主动向无人发消息的会话发话）。';
 
+    const aliases = this.memberAliasMap();
+    const memberAliases = aliases.size > 0
+      ? `已记住的群友/好友称呼备注：\n${[...aliases.entries()].map(([id, name]) => `- ${name}(${id})`).join('\n')}`
+      : '';
+
+    const stickers = this.listStickers();
+    const stickersText = stickers.length > 0
+      ? stickers.map((name) => `- mem:blobs/stickers/${name}`).join('\n')
+      : '';
+
     return {
       'qq.identity': identity,
       'qq.conversations': convLines.join('\n'),
       'qq.policy': policy,
+      'qq.memberAliases': memberAliases,
+      'qq.stickers': stickersText,
     };
   }
 
   tools(): ToolDef[] {
     return [
       this.sendTool(),
+      this.setAliasTool(),
       ...createOfficialHistoryTools({
         source: this.id,
         host: () => this.host,
@@ -1108,6 +1342,41 @@ export class QQOfficialWorld implements World {
         timezone: this.timezone,
       }),
     ];
+  }
+
+  private setAliasTool(): ToolDef {
+    return {
+      ...QQ_SET_ALIAS_DECL,
+      handler: async (args) => {
+        const openid = typeof args.openid === 'string' ? args.openid.trim() : '';
+        if (!VALID_OPENID_RE.test(openid)) {
+          return `[bad input] invalid openid "${openid}"`;
+        }
+        if (typeof args.name !== 'string') {
+          return '[bad input] name must be a string';
+        }
+        const cleaned = args.name.replace(/[\r\n=:：;；]+/g, ' ').trim().slice(0, 24);
+        const map = this.memberAliasMap();
+        if (!cleaned) {
+          map.delete(openid);
+        } else {
+          map.set(openid, cleaned);
+          this.nameByOpenId.set(openid, cleaned);
+          const priv = this.knownPrivates.get(openid);
+          if (priv) priv.name = cleaned;
+        }
+        const serialized = formatMemberAliases(map);
+        this.cfg.memberAliases = serialized;
+        try {
+          this.persist?.({ memberAliases: serialized });
+        } catch (err) {
+          this.log.warn('持久化群友称呼备注失败', { error: err instanceof Error ? err.message : String(err) });
+        }
+        return cleaned
+          ? `[saved alias] ${openid} -> ${cleaned}`
+          : `[removed alias] ${openid}`;
+      },
+    };
   }
 
   private sendTool(): ToolDef {
@@ -1130,7 +1399,7 @@ export class QQOfficialWorld implements World {
         const atList = atParsed.ids;
 
         const rawMessages = Array.isArray(args.messages)
-          ? args.messages.filter((m): m is string => typeof m === 'string' && m.trim().length > 0).slice(0, 2)
+          ? args.messages.filter((m): m is string => typeof m === 'string' && m.trim().length > 0).slice(0, MAX_BURST_MESSAGES)
           : [];
         const singleText = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : '';
         const texts = rawMessages.length > 0 ? rawMessages : (singleText ? [singleText] : []);
@@ -1209,7 +1478,10 @@ export class QQOfficialWorld implements World {
             return receipts.length ? [...receipts, note].join('\n') : note;
           }
 
-          const delay = this.nextPause();
+          const delay = this.nextPause(
+            step.kind === 'text' ? { kind: 'text', text: step.text } : { kind: 'image' },
+            i,
+          );
           if (delay > 0) await sleep(delay);
 
           try {
@@ -1282,6 +1554,9 @@ export class QQOfficialWorld implements World {
                 maxReplies: 0,
                 canPassiveReply: false,
               });
+            }
+            if (target.kind === 'group') {
+              this.lastBotReplyByGroup.set(target.id, { atMs: this.now(), followupWakes: 0 });
             }
             receipts.push(`[sent #${selfShortId} → ${this.targetDesc(target)}]`);
           } catch (err) {
@@ -1386,6 +1661,16 @@ export class QQOfficialWorld implements World {
               multiline: true,
             },
             { name: 'qq.policy', description: zhUi ? '当前主动/被动发言策略说明。' : 'Active proactive/passive reply policy.' },
+            {
+              name: 'qq.memberAliases',
+              description: zhUi ? '已记住的群友/好友称呼备注。' : 'Configured or learned member nickname remarks.',
+              multiline: true,
+            },
+            {
+              name: 'qq.stickers',
+              description: zhUi ? '工作区 blobs/stickers/ 下可直接发送的表情包列表。' : 'Available sticker handles under blobs/stickers/.',
+              multiline: true,
+            },
           ],
         },
       ],
@@ -1404,13 +1689,20 @@ export function qqOfficialDefinition(opts: {
     defaults: () => ({ ...QQ_OFFICIAL_DEFAULTS }),
     create: (ctx) => new QQOfficialWorld(ctx.cfg, {
       timezone: ctx.timezone,
+      botName: ctx.botName,
       language: opts.language,
+      stickersDir: join(ctx.botDir, 'workspace', 'blobs', 'stickers'),
+      persist: ctx.persist,
     }),
     describe: {
       tools: describeTools(QQ_OFFICIAL_TOOL_DECLS, {
         qq_send: {
-          zh: '通过 QQ 官方机器人 API 发送一条或多条消息（文字、短句连发、群 @ 成员、图片/表情包或引用回复）。',
-          en: 'Sends one or more QQ messages via QQ Official Bot API (text, short burst, group @-mentions, image/stickers, or quote reply).',
+          zh: '通过 QQ 官方机器人 API 发送一条或多条消息（文字、短句连发、群 @ 成员、纯表情包/图片或引用回复）。',
+          en: 'Sends one or more QQ messages via QQ Official Bot API (text, short burst, group @-mentions, sticker-only/image, or quote reply).',
+        },
+        qq_set_alias: {
+          zh: '为指定 QQ 用户 OpenID 记录或更新称呼/外号（仅存称呼映射，不存聊天内容）。',
+          en: 'Remembers or updates a nickname/alias for a QQ user OpenID.',
         },
         qq_read_history: {
           zh: '读取已落库的 QQ 聊天历史（私聊、被 @ 的群消息及自身回复）。',

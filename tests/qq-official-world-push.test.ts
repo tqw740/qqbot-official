@@ -1,8 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import { nullLogger } from 'cortico/core/util.ts';
 import type { QQOfficialClient } from '../src/qq-official/client.ts';
-import { QQ_OFFICIAL_DEFAULTS, QQOfficialWorld } from '../src/qq-official/world.ts';
+import { computeTypingDelayMs, QQ_OFFICIAL_DEFAULTS, QQOfficialWorld } from '../src/qq-official/world.ts';
 import type { SendMessagePayload } from '../src/qq-official/types.ts';
 
 function makeMockHost(blobs: Record<string, { bytes: Uint8Array; mime: string }> = {}) {
@@ -142,9 +145,9 @@ describe('QQOfficialWorld + PushHttpServer', () => {
     });
     await flushQueue();
 
-    // Only 1 event delivered, containing all 15 buffered context lines + the @ message
+    // Only 1 event delivered, containing all 15 buffered context lines + the @ message (with short debounce)
     expect(pushed).toHaveLength(1);
-    expect(pushed[0]!.trigger).toBe('flush');
+    expect(pushed[0]!.trigger).toBe('debounce');
     expect(pushed[0]!.event.text).toContain('共 15 条');
     expect(pushed[0]!.event.text).toContain('普通聊天第1句');
     expect(pushed[0]!.event.text).toContain('普通聊天第15句');
@@ -311,5 +314,169 @@ describe('QQOfficialWorld + PushHttpServer', () => {
     expect(sent[0]!.payload).toEqual({ msg_type: 0, content: '定时脚本播报：博客有新文章发布！' });
     expect(sent[1]!.payload).toEqual({ msg_type: 7, media: { file_info: 'FILE_INFO_URL' } });
     expect(pushed).toHaveLength(0);
+  });
+
+  it('supports dynamic typing delay, same-sender @ burst follow-up, sticky group follow-up cap, name wake, aliases, and sticker listing', async () => {
+    // 1. Dynamic typing delay scales cleanly by text length and bubble index
+    const shortFirst = computeTypingDelayMs({ kind: 'text', text: '？' }, 0, () => 0.5);
+    const longFirst = computeTypingDelayMs({ kind: 'text', text: '这是一个稍微长一点的认真解答，字数超过四十个字应该会停顿更久一点才对' }, 0, () => 0.5);
+    const burstSecond = computeTypingDelayMs({ kind: 'text', text: '你认真的吗' }, 1, () => 0.5);
+    const stickerOnly = computeTypingDelayMs({ kind: 'image' }, 0, () => 0.5);
+    expect(shortFirst).toBeGreaterThanOrEqual(600);
+    expect(shortFirst).toBeLessThan(longFirst);
+    expect(longFirst).toBeLessThanOrEqual(3000);
+    expect(burstSecond).toBeGreaterThanOrEqual(550);
+    expect(burstSecond).toBeLessThanOrEqual(2000);
+    expect(stickerOnly).toBeGreaterThanOrEqual(700);
+    expect(stickerOnly).toBeLessThanOrEqual(1400);
+
+    // 2. Setup world with temporary stickers dir and persist hook
+    const stickersDir = mkdtempSync(join(tmpdir(), 'qqbot-stickers-'));
+    try {
+      writeFileSync(join(stickersDir, '笑死.png'), Buffer.from([1, 2, 3]));
+      writeFileSync(join(stickersDir, '无语翻白眼.jpg'), Buffer.from([4, 5, 6]));
+      writeFileSync(join(stickersDir, 'notes.txt'), 'ignored');
+
+      const { host, pushed } = makeMockHost();
+      const { client, sent } = makeMockClient();
+      const persisted: Array<Record<string, unknown>> = [];
+      let nowMs = Date.parse('2026-12-29T22:00:00+08:00');
+      const cfg = {
+        ...QQ_OFFICIAL_DEFAULTS,
+        pushEnabled: false,
+        groupFollowupSeconds: 90,
+        groupWakeOnName: true,
+        botAliases: '狗子, 小酷',
+        memberAliases: 'U_ALICE=阿离',
+      };
+
+      const world = new QQOfficialWorld(cfg, {
+        client,
+        gateway: {
+          state: 'online',
+          lastError: '',
+          botUser: { id: 'BOT_1', username: 'Coo' },
+          onDispatch: vi.fn(),
+          onReady: vi.fn(),
+          start: vi.fn(async () => {}),
+          stop: vi.fn(async () => {}),
+        } as never,
+        pauseMs: 0,
+        now: () => nowMs,
+        stickersDir,
+        persist: (patch) => persisted.push(patch as Record<string, unknown>),
+      });
+      activeWorlds.push(world);
+      await world.start(host);
+
+      // envPromptVars exposes sticker handles and member aliases directly
+      const vars = world.envPromptVars();
+      expect(vars['qq.stickers']).toContain('mem:blobs/stickers/笑死.png');
+      expect(vars['qq.stickers']).toContain('mem:blobs/stickers/无语翻白眼.jpg');
+      expect(vars['qq.stickers']).not.toContain('notes.txt');
+      expect(vars['qq.memberAliases']).toContain('阿离(U_ALICE)');
+
+      // qq_set_alias remembers a new member nickname and persists it
+      const setAliasTool = world.tools().find((t) => t.name === 'qq_set_alias')!;
+      const aliasRes = await setAliasTool.handler({ openid: 'U_BOB', name: '老王' }, { role: 'main', log: nullLogger() });
+      expect(String(aliasRes)).toContain('[saved alias] U_BOB -> 老王');
+      expect(persisted).toHaveLength(1);
+      expect(cfg.memberAliases).toContain('U_BOB=老王');
+
+      // @-mention followed 2s later by an unmentioned follow-up from the SAME sender -> both delivered via debounce
+      world.handleDispatch({
+        t: 'GROUP_AT_MESSAGE_CREATE',
+        d: {
+          id: 'G_AT_1',
+          group_openid: 'GRP_BANTER',
+          author: { member_openid: 'U_BOB' },
+          content: '帮我看看这个',
+          timestamp: new Date(nowMs).toISOString(),
+        },
+      });
+      await flushQueue();
+      nowMs += 2_000;
+      world.handleDispatch({
+        t: 'GROUP_MESSAGE_CREATE',
+        d: {
+          id: 'G_AT_1_IMG',
+          group_openid: 'GRP_BANTER',
+          author: { member_openid: 'U_BOB' },
+          content: '就是刚截的那张图',
+          timestamp: new Date(nowMs).toISOString(),
+        },
+      });
+      await flushQueue();
+
+      expect(pushed).toHaveLength(2);
+      expect(pushed[0]!.event.text).toContain('老王(U_BOB)');
+      expect(pushed[1]!.event.meta?.wake_reason).toBe('burst');
+
+      // Bot sends 3-bubble punchline reply in group -> opens 90s sticky follow-up window
+      const sendTool = world.tools().find((t) => t.name === 'qq_send')!;
+      await sendTool.handler(
+        { to: 'group:GRP_BANTER', messages: ['？', '笑死', '图呢哥们'] },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(sent).toHaveLength(3);
+
+      // 3 non-@ messages arrive within 90s: first 2 wake as 'followup', 3rd stays buffered (anti-spam cap)
+      for (let i = 1; i <= 3; i++) {
+        nowMs += 10_000;
+        world.handleDispatch({
+          t: 'GROUP_MESSAGE_CREATE',
+          d: {
+            id: `G_FUP_${i}`,
+            group_openid: 'GRP_BANTER',
+            author: { member_openid: 'U_ALICE' },
+            content: `后续闲聊 ${i}`,
+            timestamp: new Date(nowMs).toISOString(),
+          },
+        });
+      }
+      await flushQueue();
+
+      // incoming had 2 (@ + burst) + 2 followups = 4 (3rd stayed in buffer; 3 qq.self events were deliver: false)
+      const incoming = () => pushed.filter((p) => p.event.type === 'qq.message');
+      expect(incoming()).toHaveLength(4);
+      expect(incoming()[2]!.event.meta?.wake_reason).toBe('followup');
+      expect(incoming()[2]!.event.text).toContain('end_turn');
+      expect(incoming()[3]!.event.meta?.wake_reason).toBe('followup');
+      expect(world.getGroupBufferStats()).toEqual({ groups: 1, messages: 1 });
+
+      // Advance past sticky window; "this is cool" must NOT wake, but calling alias "狗子" MUST wake
+      nowMs += 120_000;
+      world.handleDispatch({
+        t: 'GROUP_MESSAGE_CREATE',
+        d: {
+          id: 'G_COOL',
+          group_openid: 'GRP_BANTER',
+          author: { member_openid: 'U_ALICE' },
+          content: 'this is so cool',
+          timestamp: new Date(nowMs).toISOString(),
+        },
+      });
+      await flushQueue();
+      expect(incoming()).toHaveLength(4);
+
+      nowMs += 1_000;
+      world.handleDispatch({
+        t: 'GROUP_MESSAGE_CREATE',
+        d: {
+          id: 'G_ALIAS',
+          group_openid: 'GRP_BANTER',
+          author: { member_openid: 'U_ALICE' },
+          content: '狗子出来评价一下',
+          timestamp: new Date(nowMs).toISOString(),
+        },
+      });
+      await flushQueue();
+      expect(incoming()).toHaveLength(5);
+      expect(incoming()[4]!.event.meta?.wake_reason).toBe('name');
+      expect(incoming()[4]!.event.text).toContain('阿离(U_ALICE)');
+      expect(incoming()[4]!.event.text).toContain('this is so cool');
+    } finally {
+      rmSync(stickersDir, { recursive: true, force: true });
+    }
   });
 });

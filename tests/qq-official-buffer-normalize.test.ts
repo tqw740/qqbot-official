@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { GroupMemoryBuffer } from '../src/qq-official/group-buffer.ts';
 import {
   buildTextPayload,
+  extractSpokenGroupText,
+  formatMemberAliases,
+  matchesAnyAlias,
+  parseAliasList,
+  parseMemberAliases,
   renderC2CMessage,
   renderGroupMessage,
 } from '../src/qq-official/normalize.ts';
@@ -120,5 +125,53 @@ describe('normalize (QQ Official API v2)', () => {
       msg_seq: 2,
       message_reference: { message_id: 'REFIDX_9' },
     });
+  });
+
+  it('parses/formats member aliases, prefers alias over platform nickname, and matches bot aliases safely', () => {
+    const map = parseMemberAliases('# comment\nMEM_001=老王\nMEM_002: 阿杰；MEM_003：大锤');
+    expect(map.get('MEM_001')).toBe('老王');
+    expect(map.get('MEM_002')).toBe('阿杰');
+    expect(map.get('MEM_003')).toBe('大锤');
+    expect(formatMemberAliases(map)).toBe('MEM_001=老王\nMEM_002=阿杰\nMEM_003=大锤');
+
+    const rendered = renderGroupMessage(
+      {
+        id: 'ROBOT1.0_g2',
+        group_openid: 'GRP_1',
+        author: { member_openid: 'MEM_001', member_nickname: '原始昵称' },
+        content: '你好',
+        timestamp: '2026-12-29T11:05:00+08:00',
+      },
+      false,
+      {
+        timezone: 'Asia/Shanghai',
+        convLabel: '群「测试」',
+        aliasOf: (id) => map.get(id),
+        canUseImages: false,
+      },
+    );
+    expect(rendered.senderName).toBe('老王');
+    expect(rendered.text).toContain('老王(MEM_001): 你好');
+
+    const aliases = parseAliasList('Coo, 狗子，小酷\nCoo\na');
+    expect(aliases).toEqual(['Coo', '狗子', '小酷']);
+
+    // Pure ASCII alias must not falsely trigger on substrings like "cool" or "cookie"
+    expect(matchesAnyAlias('this is so cool!', aliases)).toBe(false);
+    expect(matchesAnyAlias('吃个 cookie', aliases)).toBe(false);
+    // Mixed Chinese + ASCII or standalone ASCII should match
+    expect(matchesAnyAlias('Coo你在吗', aliases)).toBe(true);
+    expect(matchesAnyAlias('hey coo!', aliases)).toBe(true);
+    expect(matchesAnyAlias('狗子出来挨打', aliases)).toBe(true);
+
+    // Raw <@openid> tags containing "coo" must be stripped before matching spoken text
+    const spoken = extractSpokenGroupText({
+      id: 'G_M1',
+      group_openid: 'GRP_1',
+      author: { member_openid: 'U1' },
+      content: '<@MEM_COO_999> 晚上吃火锅吗',
+    });
+    expect(spoken).toBe('晚上吃火锅吗');
+    expect(matchesAnyAlias(spoken, aliases)).toBe(false);
   });
 });

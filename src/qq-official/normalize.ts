@@ -18,6 +18,8 @@ export interface RenderIncomingOptions {
   convLabel: string;
   shortId?: number;
   selfName?: string;
+  /** User-configured or learned remark/alias; takes priority over platform nicknames. */
+  aliasOf?: (openId: string) => string | undefined;
   nameOf?: (openId: string) => string | undefined;
   /** Whether the active model accepts image blobs directly. */
   canUseImages: boolean;
@@ -37,13 +39,93 @@ const IMAGE_MIME_RE = /^image\//i;
 const GIF_RE = /image\/gif|\.gif(\?|#|$)/i;
 const MENTION_TAG_RE = /<@([A-Za-z0-9_-]+)>/g;
 const INLINE_AT_RE = /<at\s+(?:id|openid|qq)="([A-Za-z0-9_-]+|all)"\s*\/>/gi;
+const MEMBER_ALIAS_LINE_RE = /^([A-Za-z0-9_-]{4,128})\s*[=:：]\s*(.+)$/;
+const ASCII_ONLY_RE = /^[\x00-\x7F]+$/;
 
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v.trim().length > 0;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function shortOpenId(id: string): string {
   return id.length > 10 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id;
+}
+
+/** Parses `OpenID=称呼` / `OpenID: 称呼` lines into a map of OpenID -> nickname. */
+export function parseMemberAliases(raw: string | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!raw) return out;
+  for (const part of raw.split(/[\r\n;；]+/)) {
+    const line = part.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = MEMBER_ALIAS_LINE_RE.exec(line);
+    if (!m) continue;
+    const id = m[1]!.trim();
+    const alias = m[2]!.trim().slice(0, 24);
+    if (id && alias) out.set(id, alias);
+  }
+  return out;
+}
+
+/** Formats an OpenID -> nickname map back into canonical `OpenID=称呼` lines. */
+export function formatMemberAliases(aliases: ReadonlyMap<string, string>): string {
+  return [...aliases.entries()].map(([id, name]) => `${id}=${name}`).join('\n');
+}
+
+/** Parses comma/newline/semicolon separated bot aliases (deduplicated, min length 2). */
+export function parseAliasList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,，;；]+/)) {
+    const item = part.trim();
+    if (item.length < 2) continue;
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Checks whether spoken text mentions any bot name/alias.
+ * Pure ASCII names (e.g. "Coo") enforce ASCII alphanumeric boundaries so "cool" or "cookie" won't trigger,
+ * while still matching mixed CJK sentences like "Coo在吗".
+ */
+export function matchesAnyAlias(text: string, aliases: readonly string[]): boolean {
+  const cleaned = text.trim();
+  if (!cleaned || aliases.length === 0) return false;
+  const lower = cleaned.toLowerCase();
+  for (const raw of aliases) {
+    const alias = raw.trim();
+    if (alias.length < 2) continue;
+    if (ASCII_ONLY_RE.test(alias)) {
+      const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(alias)}(?![A-Za-z0-9])`, 'i');
+      if (re.test(cleaned)) return true;
+    } else if (lower.includes(alias.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Extracts plain spoken text from a group event (with raw `<@openid>` tags removed) for alias matching. */
+export function extractSpokenGroupText(ev: GroupMessageEvent): string {
+  const parts: string[] = [];
+  if (isNonEmptyString(ev.content)) {
+    const stripped = ev.content.replace(MENTION_TAG_RE, ' ').trim();
+    if (stripped) parts.push(stripped);
+  }
+  for (const att of ev.attachments ?? []) {
+    if (isNonEmptyString(att.asr_refer_text)) {
+      parts.push(att.asr_refer_text.trim());
+    }
+  }
+  return parts.join(' ').trim();
 }
 
 export function looksLikeGifAttachment(att: MessageAttachment): boolean {
@@ -150,20 +232,21 @@ function replaceGroupMentions(
   content: string,
   ev: GroupMessageEvent,
   selfName: string,
+  aliasOf?: (openId: string) => string | undefined,
   nameOf?: (openId: string) => string | undefined,
 ): string {
   const mentionMap = new Map<string, { label: string; isYou: boolean }>();
   for (const m of ev.mentions ?? []) {
     const oid = m.member_openid || m.id;
     if (!oid) continue;
-    const name = m.member_nickname || m.username || nameOf?.(oid) || shortOpenId(oid);
+    const name = aliasOf?.(oid) || m.member_nickname || m.username || nameOf?.(oid) || shortOpenId(oid);
     mentionMap.set(oid, { label: m.is_you ? `${selfName}(你)` : `${name}(${oid})`, isYou: !!m.is_you });
   }
   return content.replace(MENTION_TAG_RE, (_full, id: string) => {
     if (id.toLowerCase() === 'all') return '@全体成员';
     const hit = mentionMap.get(id);
     if (hit) return `@${hit.label}`;
-    const known = nameOf?.(id);
+    const known = aliasOf?.(id) || nameOf?.(id);
     return known ? `@${known}(${id})` : `@${id}`;
   });
 }
@@ -179,7 +262,10 @@ export function renderC2CMessage(
   opts: RenderIncomingOptions,
 ): RenderedOfficialIncoming {
   const senderId = ev.author?.user_openid || ev.author?.id || 'unknown';
-  const senderName = ev.author?.username?.trim() || opts.nameOf?.(senderId) || shortOpenId(senderId);
+  const senderName = opts.aliasOf?.(senderId)
+    || ev.author?.username?.trim()
+    || opts.nameOf?.(senderId)
+    || shortOpenId(senderId);
   const timestampMs = parseTimestampMs(ev.timestamp);
   const images: BufferedImageRef[] = [];
   const parts: string[] = [];
@@ -224,7 +310,8 @@ export function renderGroupMessage(
 ): RenderedOfficialIncoming {
   const selfName = opts.selfName || '你';
   const senderId = ev.author?.member_openid || ev.author?.id || 'unknown';
-  const senderName = ev.author?.member_nickname?.trim()
+  const senderName = opts.aliasOf?.(senderId)
+    || ev.author?.member_nickname?.trim()
     || ev.author?.username?.trim()
     || opts.nameOf?.(senderId)
     || shortOpenId(senderId);
@@ -257,7 +344,7 @@ export function renderGroupMessage(
       if (ark.text) parts.push(ark.text);
       if (ark.previewUrl) images.push({ url: ark.previewUrl, isGif: false });
     } else if (isNonEmptyString(ev.content)) {
-      const replaced = replaceGroupMentions(ev.content.trim(), ev, selfName, opts.nameOf);
+      const replaced = replaceGroupMentions(ev.content.trim(), ev, selfName, opts.aliasOf, opts.nameOf);
       if (isAtEvent && !replaced.includes(`@${selfName}(你)`)) {
         parts.push(`@${selfName}(你)`);
       }

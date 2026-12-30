@@ -52,7 +52,11 @@ export function seed(home: string, language: Language, opts: SeedOptions = {}): 
     const region = defaultRegion(language);
     const endpointDir = join(home, 'providers', endpointName(vendor, region));
     mkdirSync(endpointDir, { recursive: true });
-    write(join(endpointDir, 'config.json'), vendorEntry(vendor, vendor.model, region));
+    const entry = vendorEntry(vendor, vendor.model, region);
+    write(join(endpointDir, 'config.json'), {
+      ...entry,
+      spec: { ...entry.spec, reasoningEffort: 'low' },
+    });
 
     const web: Record<string, unknown> = { port: opts.port ?? DEFAULT_PORT };
     if (opts.host) web.host = opts.host;

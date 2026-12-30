@@ -30,6 +30,7 @@ describe('seed', () => {
     expect(existsSync(join(deploy, 'workspace', 'CONSTITUTION.md'))).toBe(true);
 
     const cfg = JSON.parse(readFileSync(join(deploy, 'config.json'), 'utf8')) as {
+      activeProvider: string;
       web: { port: number; host: string };
       worlds: { qq: { enabled: boolean; groupContextMaxMessages: number; pushPort: number } };
     };
@@ -38,6 +39,18 @@ describe('seed', () => {
     expect(cfg.worlds.qq.enabled).toBe(true);
     expect(cfg.worlds.qq.groupContextMaxMessages).toBe(30);
     expect(cfg.worlds.qq.pushPort).toBe(18081);
+
+    // Default provider starts with low thinking effort for snappy conversational replies
+    const providerCfg = JSON.parse(
+      readFileSync(join(home, 'providers', cfg.activeProvider, 'config.json'), 'utf8'),
+    ) as { spec: { reasoningEffort: string } };
+    expect(providerCfg.spec.reasoningEffort).toBe('low');
+
+    // Default Chinese persona is QQ-native snarky-friend style (no desktop-pet leftovers)
+    const initialConstitution = readFileSync(join(deploy, 'workspace', 'CONSTITUTION.md'), 'utf8');
+    expect(initialConstitution).toContain('损友');
+    expect(initialConstitution).not.toContain('桌面宠物');
+    expect(initialConstitution).not.toContain('屏幕底边');
 
     // Second seed preserves edited CONSTITUTION.md
     const constitution = join(deploy, 'workspace', 'CONSTITUTION.md');
