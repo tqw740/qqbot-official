@@ -27,6 +27,14 @@ import type {
 import type { Language } from 'cortico/core/language.ts';
 import { nullLogger, nowIso, shortTime, SYSTEM_TIMEZONE } from 'cortico/core/util.ts';
 import { describeTools, type DeepPartial, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
+import type { AlarmDeliveryHint } from '../alarms.ts';
+import {
+  DEFAULT_QQ_SMTP_HOST,
+  DEFAULT_QQ_SMTP_PORT,
+  isValidEmailAddress,
+  parseMemberEmails,
+  sendSmtpEmail,
+} from '../email-notify.ts';
 import {
   DEFAULT_API_BASE_URL,
   formatFriendlyApiError,
@@ -155,6 +163,15 @@ export interface QQOfficialConfigSection extends WorldSection {
   pushHost: string;
   pushPort: number;
   pushToken: string;
+  /** QQ Mail (or compatible SMTPS) reminder channel for unlimited cross-hour/cross-day alarm fallback. */
+  mailSmtpHost: string;
+  mailSmtpPort: number;
+  mailUser: string;
+  mailPass: string;
+  mailTo: string;
+  mailFromName: string;
+  /** Optional `OpenID=xxx@qq.com` lines so individual friends can receive their own email reminders. */
+  memberEmails: string;
 }
 
 export const QQ_OFFICIAL_DEFAULTS: QQOfficialConfigSection = {
@@ -180,6 +197,13 @@ export const QQ_OFFICIAL_DEFAULTS: QQOfficialConfigSection = {
   pushHost: '127.0.0.1',
   pushPort: 17789,
   pushToken: '',
+  mailSmtpHost: DEFAULT_QQ_SMTP_HOST,
+  mailSmtpPort: DEFAULT_QQ_SMTP_PORT,
+  mailUser: '',
+  mailPass: '',
+  mailTo: '',
+  mailFromName: 'Coo',
+  memberEmails: '',
 };
 
 interface KnownMessageRecord {
@@ -214,6 +238,7 @@ export interface QQOfficialWorldDeps {
   client?: QQOfficialClient;
   gateway?: QQOfficialGateway;
   downloadImage?: typeof downloadImageBytes;
+  sendEmail?: typeof sendSmtpEmail;
   pauseMs?: number | ((step: TypingStepHint, stepIndex: number) => number);
   now?: () => number;
   stickersDir?: string;
@@ -288,7 +313,7 @@ const QQ_SET_ALIAS_DECL: Omit<ToolDef, 'handler'> = {
 const QQ_CONTEXT_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq_context',
   description:
-    'Read live QQ bot status: current bot identity, known group/private conversations with full OpenIDs and remaining passive reply slots, saved member aliases, and available stickers in blobs/stickers/. Use this when checking newly joined chats, newly saved stickers, or updated aliases.',
+    'Read live QQ bot status: current bot identity, known group/private conversations with full OpenIDs and remaining passive reply slots, saved member aliases, available stickers in blobs/stickers/, and QQ Mail reminder channel status.',
   tags: ['read', 'snapshot'],
   parameters: {
     type: 'object',
@@ -297,10 +322,36 @@ const QQ_CONTEXT_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+const QQ_SEND_EMAIL_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'qq_send_email',
+  description:
+    'Send a friendly plain-text reminder email via configured QQ Mail SMTP (pops up inside the user\'s QQ app via "QQ 邮箱提醒" with unlimited quota). Use this when a scheduled alarm fires outside QQ\'s 58-minute passive reply window, or when the user asks for an email reminder/test email.',
+  tags: ['speak'],
+  parameters: {
+    type: 'object',
+    properties: {
+      subject: {
+        type: 'string',
+        description: 'Short, friendly email subject (1-60 chars), e.g. "四点有实验别忘啦".',
+      },
+      body: {
+        type: 'string',
+        description: 'Concise friendly reminder body (plain text, natural conversational tone).',
+      },
+      to_openid: {
+        type: 'string',
+        description: 'Optional OpenID of the friend to remind (matches configured memberEmails; omit for the default configured QQ Mail recipient).',
+      },
+    },
+    required: ['subject', 'body'],
+  },
+};
+
 export const QQ_OFFICIAL_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   QQ_SEND_DECL,
   QQ_SET_ALIAS_DECL,
   QQ_CONTEXT_DECL,
+  QQ_SEND_EMAIL_DECL,
   ...OFFICIAL_HISTORY_TOOL_DECLS,
 ];
 
@@ -501,6 +552,65 @@ function qqOfficialConfigGroup(language: Language): ConfigGroup {
             ? '脚本调用 POST /push 时携带的 Bearer / X-Push-Token 密钥（留空时回落环境变量 QQ_PUSH_TOKEN）。'
             : 'Secret token required for /push, /targets, and /health (falls back to QQ_PUSH_TOKEN env).',
         },
+        'worlds.qq.mailUser': {
+          type: 'string',
+          title: zhUi ? 'QQ 邮箱发件账号' : 'QQ Mail SMTP user',
+          'x-hot': true,
+          description: zhUi
+            ? '用于跨天闹钟无限量提醒的发件邮箱（如 123456@qq.com；留空回落 QQ_MAIL_USER）。发给自己时手机 QQ 的「QQ 邮箱提醒」会直接弹窗。'
+            : 'Sender email address for unlimited cross-day alarm reminders (falls back to QQ_MAIL_USER env).',
+        },
+        'worlds.qq.mailPass': {
+          type: 'string',
+          title: zhUi ? 'QQ 邮箱 SMTP 授权码' : 'QQ Mail SMTP auth code',
+          'x-hot': true,
+          description: zhUi
+            ? 'QQ 邮箱网页版 → 设置 → 账号 → POP3/IMAP/SMTP 中生成的 16 位授权码（不是 QQ 密码；留空回落 QQ_MAIL_PASS）。'
+            : '16-char SMTP authorization code from QQ Mail settings (falls back to QQ_MAIL_PASS env).',
+        },
+        'worlds.qq.mailTo': {
+          type: 'string',
+          title: zhUi ? '默认收件 QQ 邮箱' : 'Default reminder recipient email',
+          'x-hot': true,
+          description: zhUi
+            ? '默认接收闹钟提醒的邮箱；留空时默认发给上方的发件邮箱本身（回落 QQ_MAIL_TO）。'
+            : 'Default recipient email for alarm reminders; defaults to mailUser when empty (falls back to QQ_MAIL_TO env).',
+        },
+        'worlds.qq.mailFromName': {
+          type: 'string',
+          title: zhUi ? '邮件发件人昵称' : 'Reminder sender display name',
+          'x-hot': true,
+          description: zhUi
+            ? '在手机 QQ「QQ 邮箱提醒」里显示的发件人名字（默认 Coo）。'
+            : 'Display name shown on reminder emails (default: Coo).',
+        },
+        'worlds.qq.mailSmtpHost': {
+          type: 'string',
+          title: zhUi ? 'SMTP 服务器地址' : 'SMTP host',
+          'x-hot': true,
+          description: zhUi
+            ? '默认 smtp.qq.com（留空回落 QQ_MAIL_SMTP_HOST）。'
+            : 'SMTP host (default smtp.qq.com; falls back to QQ_MAIL_SMTP_HOST).',
+        },
+        'worlds.qq.mailSmtpPort': {
+          type: 'integer',
+          title: zhUi ? 'SMTP 端口' : 'SMTP port',
+          minimum: 1,
+          maximum: 65535,
+          multipleOf: 1,
+          'x-hot': true,
+          description: zhUi
+            ? '默认 465（SSL/TLS 加密端口，回落 QQ_MAIL_SMTP_PORT）。'
+            : 'SMTP port (default 465 implicit TLS; falls back to QQ_MAIL_SMTP_PORT).',
+        },
+        'worlds.qq.memberEmails': {
+          type: 'string',
+          title: zhUi ? '好友邮箱映射（可选）' : 'Per-member emails (optional)',
+          'x-hot': true,
+          description: zhUi
+            ? '可选：每行一条「OpenID=xxx@qq.com」，给亲友小群里其他同学也配置各自的 QQ 邮箱提醒。'
+            : 'Optional `OpenID=email` lines so individual group friends can receive their own email reminders.',
+        },
       },
     },
   };
@@ -514,6 +624,7 @@ export class QQOfficialWorld implements World {
   private readonly botName: string;
   private readonly getLanguage: () => Language;
   private readonly downloadImage: typeof downloadImageBytes;
+  private readonly sendEmail: typeof sendSmtpEmail;
   private readonly nextPause: (step: TypingStepHint, stepIndex: number) => number;
   private readonly now: () => number;
   private readonly stickersDir?: string;
@@ -558,6 +669,7 @@ export class QQOfficialWorld implements World {
     this.botName = deps.botName?.trim() || '';
     this.getLanguage = deps.language ?? (() => 'zh');
     this.downloadImage = deps.downloadImage ?? downloadImageBytes;
+    this.sendEmail = deps.sendEmail ?? sendSmtpEmail;
     const pause = deps.pauseMs;
     this.nextPause = pause === undefined
       ? (step, idx) => computeTypingDelayMs(step, idx)
@@ -644,6 +756,101 @@ export class QQOfficialWorld implements World {
 
   private resolvedPushToken(): string {
     return (this.cfg.pushToken || process.env.QQ_PUSH_TOKEN || '').trim();
+  }
+
+  private resolvedMailConfig(): {
+    host: string;
+    port: number;
+    user: string;
+    pass: string;
+    defaultTo: string;
+    fromName: string;
+    memberEmails: Map<string, string>;
+  } {
+    const envHost = (process.env.QQ_MAIL_SMTP_HOST || '').trim();
+    const host = (
+      envHost && (!this.cfg.mailSmtpHost || this.cfg.mailSmtpHost === QQ_OFFICIAL_DEFAULTS.mailSmtpHost)
+        ? envHost
+        : (this.cfg.mailSmtpHost || envHost || DEFAULT_QQ_SMTP_HOST)
+    ).trim();
+
+    const envPort = Number(process.env.QQ_MAIL_SMTP_PORT);
+    const port = (
+      Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 && this.cfg.mailSmtpPort === QQ_OFFICIAL_DEFAULTS.mailSmtpPort
+        ? envPort
+        : (Number.isInteger(this.cfg.mailSmtpPort) && this.cfg.mailSmtpPort > 0 ? this.cfg.mailSmtpPort : DEFAULT_QQ_SMTP_PORT)
+    );
+
+    const user = (this.cfg.mailUser || process.env.QQ_MAIL_USER || '').trim();
+    const pass = (this.cfg.mailPass || process.env.QQ_MAIL_PASS || '').trim();
+    const defaultTo = (this.cfg.mailTo || process.env.QQ_MAIL_TO || user).trim();
+    const envFrom = (process.env.QQ_MAIL_FROM_NAME || '').trim();
+    const fromName = (
+      envFrom && (!this.cfg.mailFromName || this.cfg.mailFromName === QQ_OFFICIAL_DEFAULTS.mailFromName)
+        ? envFrom
+        : (this.cfg.mailFromName || envFrom || this.botName || 'Coo')
+    ).trim();
+    const memberEmails = parseMemberEmails(this.cfg.memberEmails);
+    return { host, port, user, pass, defaultTo, fromName, memberEmails };
+  }
+
+  private resolveEmailRecipient(toOpenId?: string): { ok: true; to: string } | { ok: false; error: string } {
+    const mail = this.resolvedMailConfig();
+    if (!mail.user || !mail.pass) {
+      return {
+        ok: false,
+        error: '尚未配置 QQ 邮箱发件账号或 SMTP 授权码（可在 .env 中设置 QQ_MAIL_USER / QQ_MAIL_PASS，或在 WebUI 的 QQ 官方机器人设置中填写）。',
+      };
+    }
+    const oid = toOpenId?.trim();
+    if (oid) {
+      const mapped = mail.memberEmails.get(oid);
+      if (mapped) return { ok: true, to: mapped };
+      if (mail.memberEmails.size > 0) {
+        const alias = this.aliasOf(oid) || this.nameByOpenId.get(oid) || shortOpenId(oid);
+        return {
+          ok: false,
+          error: `尚未给 ${alias}(${oid}) 配置收件邮箱（请在 WebUI 的 memberEmails 中添加 ${oid}=对方QQ邮箱）。`,
+        };
+      }
+    }
+    if (!mail.defaultTo || !isValidEmailAddress(mail.defaultTo)) {
+      return { ok: false, error: '默认收件 QQ 邮箱无效或未配置。' };
+    }
+    return { ok: true, to: mail.defaultTo };
+  }
+
+  /** Queries live QQ passive-window and QQ Mail reminder readiness for an alarm wakeup. */
+  describeAlarmDelivery(target?: string, senderOpenId?: string): AlarmDeliveryHint {
+    const nowMs = this.now();
+    let passiveAvailable = false;
+    let passiveMinutesLeft: number | undefined;
+    let passiveSlotsLeft: number | undefined;
+
+    if (target) {
+      const conv = parseOfficialConv(target);
+      if (conv) {
+        const anchor = this.passiveAnchors.get(formatOfficialConv(conv));
+        if (anchor) {
+          const remainMs = PASSIVE_WINDOW_MS - (nowMs - anchor.receivedAtMs);
+          const remainSlots = Math.max(0, anchor.maxReplies - anchor.nextSeq + 1);
+          if (remainMs > 0 && remainSlots > 0) {
+            passiveAvailable = true;
+            passiveMinutesLeft = Math.max(1, Math.ceil(remainMs / 60_000));
+            passiveSlotsLeft = remainSlots;
+          }
+        }
+      }
+    }
+
+    const emailConfigured = this.resolveEmailRecipient(senderOpenId).ok;
+    return {
+      passiveAvailable,
+      ...(passiveMinutesLeft !== undefined ? { passiveMinutesLeft } : {}),
+      ...(passiveSlotsLeft !== undefined ? { passiveSlotsLeft } : {}),
+      emailConfigured,
+      aiProactive: this.cfg.aiProactive,
+    };
   }
 
   private isConvAllowed(conv: OfficialConv): boolean {
@@ -1456,6 +1663,7 @@ export class QQOfficialWorld implements World {
       this.sendTool(),
       this.setAliasTool(),
       this.contextTool(),
+      this.sendEmailTool(),
       ...createOfficialHistoryTools({
         source: this.id,
         host: () => this.host,
@@ -1463,6 +1671,54 @@ export class QQOfficialWorld implements World {
         timezone: this.timezone,
       }),
     ];
+  }
+
+  private sendEmailTool(): ToolDef {
+    return {
+      ...QQ_SEND_EMAIL_DECL,
+      handler: async (args) => {
+        const subject = typeof args.subject === 'string' ? args.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 60) : '';
+        const body = typeof args.body === 'string' ? args.body.trim().slice(0, 2000) : '';
+        const toOpenId = typeof args.to_openid === 'string' && args.to_openid.trim() ? args.to_openid.trim() : undefined;
+        if (!subject) return '[bad input] subject 不能为空';
+        if (!body) return '[bad input] body 不能为空';
+
+        const recipient = this.resolveEmailRecipient(toOpenId);
+        if (!recipient.ok) return `[email unavailable] ${recipient.error}`;
+
+        const mail = this.resolvedMailConfig();
+        try {
+          await this.sendEmail(
+            {
+              host: mail.host,
+              port: mail.port,
+              user: mail.user,
+              pass: mail.pass,
+              fromName: mail.fromName,
+            },
+            { to: recipient.to, subject, body },
+          );
+          if (this.host) {
+            await this.host.pushEvent(
+              {
+                type: 'qq.email',
+                ts: nowIso(this.timezone, new Date(this.now())),
+                source: this.id,
+                text: `[QQ邮箱提醒 ${shortTime(this.timezone, new Date(this.now()))}] 你 → ${recipient.to}｜${subject}: ${body}`,
+                senderKey: this.gateway?.botUser?.id || 'self',
+                meta: { to_email: recipient.to, subject, ...(toOpenId ? { to_openid: toOpenId } : {}) },
+              },
+              { deliver: false },
+            ).catch(() => {});
+          }
+          return `[email sent → ${recipient.to}] 标题「${subject}」已通过 QQ 邮箱发出。`;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.log.warn('发送 QQ 邮箱提醒失败', { to: recipient.to, error: msg });
+          return `[email failed] ${msg}`;
+        }
+      },
+    };
   }
 
   private contextTool(): ToolDef {
@@ -1511,6 +1767,16 @@ export class QQOfficialWorld implements World {
         const stickers = this.listStickers();
         sections.push(
           `表情包库存（blobs/stickers/）：\n${stickers.length ? stickers.map((s) => `- mem:blobs/stickers/${s}`).join('\n') : '(空)'}`,
+        );
+
+        const mailCfg = this.resolvedMailConfig();
+        const mailReady = Boolean(mailCfg.user && mailCfg.pass && isValidEmailAddress(mailCfg.defaultTo));
+        const memberEmailLines = [...mailCfg.memberEmails.entries()]
+          .map(([oid, addr]) => `${this.aliasOf(oid) || this.nameByOpenId.get(oid) || shortOpenId(oid)}(${oid}) -> ${addr}`);
+        sections.push(
+          mailReady
+            ? `QQ 邮箱提醒通道：已就绪（发件人 ${mailCfg.fromName} <${mailCfg.user}>，默认收件 ${mailCfg.defaultTo}${memberEmailLines.length ? `；已配置好友邮箱：${memberEmailLines.join('、')}` : ''}）`
+            : 'QQ 邮箱提醒通道：未配置（超过 58 分钟被动窗口的跨天提醒需配置 QQ_MAIL_USER 与 QQ_MAIL_PASS）',
         );
         return sections.join('\n\n');
       },
@@ -1824,11 +2090,19 @@ export class QQOfficialWorld implements World {
       },
     };
 
+    const mailCfg = this.resolvedMailConfig();
+    const mailReady = Boolean(mailCfg.user && mailCfg.pass && isValidEmailAddress(mailCfg.defaultTo));
+
     return {
       label: zhUi ? 'QQ 官方机器人' : 'QQ Official Bot',
       lamps: [
         { label: zhUi ? 'QQ 网关' : 'QQ Gateway', state: gwLampState, hint: gwHint },
         { label: zhUi ? '脚本推送' : 'Push API', state: pushLampState, hint: pushHint },
+        {
+          label: zhUi ? 'QQ 邮箱提醒' : 'QQ Mail',
+          state: mailReady ? 'online' : 'offline',
+          hint: mailReady ? mailCfg.defaultTo : (zhUi ? '未配置 QQ 邮箱与授权码' : 'Not configured'),
+        },
       ],
       badges: [
         {
@@ -1908,8 +2182,12 @@ export function qqOfficialDefinition(opts: {
           en: 'Remembers or updates a nickname/alias for a QQ user OpenID.',
         },
         qq_context: {
-          zh: '实时查看当前机器人身份、已知群聊/私聊 OpenID、被动回复剩余额度、群友备注与可用表情包库存。',
-          en: 'Reads live bot identity, discovered conversations with passive reply status, member aliases, and available stickers.',
+          zh: '实时查看当前机器人身份、已知群聊/私聊 OpenID、被动回复剩余额度、群友备注、可用表情包库存与 QQ 邮箱提醒状态。',
+          en: 'Reads live bot identity, discovered conversations with passive reply status, member aliases, available stickers, and QQ Mail status.',
+        },
+        qq_send_email: {
+          zh: '通过 QQ 邮箱发送提醒邮件（跨小时/跨天闹钟到期时自动弹出手机 QQ 的「QQ 邮箱提醒」，不消耗 QQ 主动消息额度）。',
+          en: 'Sends a reminder email via configured QQ Mail SMTP for unlimited cross-day alarm reminders.',
         },
         qq_read_history: {
           zh: '读取已落库的 QQ 聊天历史（私聊、被 @ 的群消息及自身回复）。',

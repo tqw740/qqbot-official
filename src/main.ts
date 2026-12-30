@@ -27,7 +27,7 @@ import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/per
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import { appLanguage } from './language.ts';
 import { coopanionPersona } from './persona.ts';
-import { qqOfficialDefinition } from './qq-official/world.ts';
+import { qqOfficialDefinition, QQOfficialWorld } from './qq-official/world.ts';
 import { DEFAULT_PORT, DEPLOYMENT, detectLegacyDeploymentHints, DISPLAY_NAME, seed } from './seed.ts';
 import { WEB_FETCH_DECL, webFetchTool } from './web-fetch.ts';
 
@@ -147,6 +147,11 @@ export async function main(): Promise<void> {
         orientationOverrideFile: join(loaded.rootDir, 'prompts', 'ORIENTATION.md'),
         firstTurnDir: join(loaded.rootDir, 'prompts'),
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
+      });
+      const qqWorld = worlds.find((w): w is QQOfficialWorld => w instanceof QQOfficialWorld);
+      persona.configureAlarms({
+        timezone: () => cfg.timezone,
+        describeDelivery: (target, senderOpenId) => qqWorld?.describeAlarmDelivery(target, senderOpenId) ?? null,
       });
       persona.snapshot('qqbot-official');
       return {

@@ -22,10 +22,11 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EventEnvelope, SessionOpeningReason, ToolDef, WorldLifecycleEvent } from 'cortico/core/types.ts';
+import type { CoreApi, EventEnvelope, SessionOpeningReason, ToolDef, WorldLifecycleEvent } from 'cortico/core/types.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
+import { ALARM_TOOL_DECLS, AlarmManager, type AlarmManagerOptions } from './alarms.ts';
 
 /** The workspace file that goes into the prefix as Coo's notes on the person. */
 export const PARTNER_FILE = 'PARTNER.md';
@@ -43,7 +44,7 @@ export const MEMORY_NOTE = [
   '- 一个主题一个文件，文件名要一眼看出里面装了什么（比如 partner/food-likes.md，不要叫 notes2.md）。',
   '- 新建文件前先用 glob_files 或 grep_files 找找有没有同主题的旧文件，优先原地更新；事实变了直接改掉或删掉旧的。',
   '- 发现两份文件记的是同一件事时，顺手合并并删掉多余的那份。',
-  `- 答应朋友的事或还没做完的事记在 ${TODO_FILE}，写上提出日期，做完了就删掉。`,
+  `- 答应朋友的事或还没做完的事记在 ${TODO_FILE}，写上提出日期；有明确提醒时间的（如“半小时后叫我”或“明天十六点有实验”），同时调用 schedule_wake 定好闹钟，做完了就删掉。`,
   '- 跟时间相关的记录把日期写进文件名（比如 log/2026-12.md）；文件内容里写具体日期（如 2026-12-30），不要写“今天”“明天”，因为隔天再读会乱。每批新事件都会自带日期。',
   `- 文件变长时用 move_file（带 offset 和 limit）把旧内容挪进 ${ARCHIVE_DIR}/；完结的文件或文件夹可整份挪过去。前缀清单里 ${ARCHIVE_DIR}/ 只折成一行，grep_files 依然能搜到它。`,
 ].join('\n');
@@ -154,6 +155,28 @@ export function coopanionPersona(Base: typeof Cormini) {
   return class CoopanionPersona extends Base {
     /** Commits wait for the one before: Git's index takes one writer, and a turn often writes several files. */
     private commits: Promise<unknown> = Promise.resolve();
+    private alarmOpts: AlarmManagerOptions = {};
+    private alarms: AlarmManager | null = null;
+
+    /** Configures timezone and QQ delivery inspection for persisted `schedule_wake` alarms. */
+    configureAlarms(opts: AlarmManagerOptions): void {
+      this.alarmOpts = opts;
+    }
+
+    override attach(core: CoreApi): void {
+      super.attach(core);
+      this.alarms = new AlarmManager(core, this.alarmOpts);
+    }
+
+    protected override mainTailTools(): ToolDef[] {
+      const alarmTools: ToolDef[] = this.alarms
+        ? this.alarms.tools()
+        : ALARM_TOOL_DECLS.map((decl) => ({
+            ...decl,
+            handler: async () => '[alarm unavailable] 定时器尚未初始化',
+          }));
+      return [...alarmTools, ...super.mainTailTools()];
+    }
 
     private get git(): WorkspaceGit {
       return this.memory.git;

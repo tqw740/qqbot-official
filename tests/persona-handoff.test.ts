@@ -107,7 +107,8 @@ describe('persona & handoff prompt hygiene', () => {
     const full = segments.map((s) => s.text).join('\n');
 
     expect(PARTNER_NOTE).toContain('PARTNER.md');
-    expect(MEMORY_NOTE).not.toMatch(/alarm|闹钟/i);
+    expect(MEMORY_NOTE).toContain('schedule_wake');
+    expect(persona.ownToolNames()).toEqual(expect.arrayContaining(['schedule_wake', 'list_wakes', 'cancel_wake']));
     expect(full).toContain('工作区现有文件');
     expect(full).toContain('你在多轮对话和不同会话之间是持续存在的');
     expect(full).not.toMatch(/on stream|subtitles|backstage|not on stage/i);
