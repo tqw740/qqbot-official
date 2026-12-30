@@ -6,7 +6,7 @@
  * - `cortico-provider-coo` model presets + ChatGPT sign-in + extension providers
  */
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { BotDefinition } from 'cortico/bot.ts';
 import { createBot } from 'cortico/bot.ts';
 import { announceDataDir, consumeBootFlags } from 'cortico/boot.ts';
@@ -16,7 +16,8 @@ import { loadDeployment } from 'cortico/deploy.ts';
 import { loadExtensions } from 'cortico/extensions.ts';
 import { deploymentRoot, providersRoot, repoRoot } from 'cortico/paths.ts';
 import { providerModules, registerProviderModules } from 'cortico/providers/registry.ts';
-import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
+import { describeTools, withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
+import type { ConsoleConfigSection } from 'cortico/worlds/console/config.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
 import type { WebSearchConfigSection } from 'cortico/worlds/websearch/config.ts';
 import { WEBSEARCH } from 'cortico/worlds/websearch/definition.ts';
@@ -27,7 +28,11 @@ import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts'
 import { appLanguage } from './language.ts';
 import { coopanionPersona } from './persona.ts';
 import { qqOfficialDefinition } from './qq-official/world.ts';
-import { DEFAULT_PORT, DEPLOYMENT, DISPLAY_NAME, seed } from './seed.ts';
+import { DEFAULT_PORT, DEPLOYMENT, detectLegacyDeploymentHints, DISPLAY_NAME, seed } from './seed.ts';
+import { WEB_FETCH_DECL, webFetchTool } from './web-fetch.ts';
+
+const ORIENTATION_ZH_FILE = fileURLToPath(new URL('./orientation.zh.md', import.meta.url));
+const CONSOLE_ENV_PROMPT_FILE = fileURLToPath(new URL('./console-env-prompt.md', import.meta.url));
 
 async function cormini() {
   const load = <T>(...path: string[]) => import(pathToFileURL(join(repoRoot(), 'bots', 'cormini', ...path)).href) as Promise<T>;
@@ -70,21 +75,64 @@ export async function main(): Promise<void> {
     pushPort: optionalIntEnv('QQ_PUSH_PORT', 1, 65535),
   });
 
+  for (const hint of detectLegacyDeploymentHints(home)) {
+    console.warn(`[qqbot-official] 升级提示: ${hint}`);
+  }
+
   const deployDir = join(home, DEPLOYMENT);
+  const CONSOLE_OFFICIAL: WorldDefinition<ConsoleConfigSection> = {
+    ...CONSOLE,
+    create: (ctx) => {
+      const world = CONSOLE.create(ctx);
+      if (world.webUi) {
+        const origWebUi = world.webUi.bind(world);
+        world.webUi = (lang) => {
+          const decl = origWebUi(lang);
+          return {
+            ...decl,
+            promptDocs: decl.promptDocs?.map((doc) =>
+              doc.role === 'envPrompt' ? { ...doc, path: CONSOLE_ENV_PROMPT_FILE } : doc,
+            ),
+          };
+        };
+      }
+      return world;
+    },
+  };
   const QQ_OFFICIAL = qqOfficialDefinition({ language });
   const WEBSEARCH_OFFICIAL: WorldDefinition<WebSearchConfigSection> = {
     ...WEBSEARCH,
     defaults: () => ({ ...WEBSEARCH.defaults(), provider: 'deepseek' }),
+    create: (ctx) => {
+      const world = WEBSEARCH.create(ctx);
+      const origTools = world.tools.bind(world);
+      const fetchTool = webFetchTool();
+      world.tools = () => [...origTools(), fetchTool];
+      return world;
+    },
+    describe: {
+      events: WEBSEARCH.describe?.events ?? [],
+      tools: [
+        ...(WEBSEARCH.describe?.tools ?? []),
+        ...describeTools([WEB_FETCH_DECL], {
+          web_fetch: {
+            zh: '抓取并提取公开网页正文，用于看懂好友分享的文章、帖子或 QQ 卡片链接。',
+            en: 'Fetches and extracts readable text from a public web page URL shared in chat.',
+          },
+        }),
+      ],
+    },
   };
 
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig> = {
     ...base.definition,
-    declares: [CONSOLE.id, QQ_OFFICIAL.id, WEBSEARCH_OFFICIAL.id],
+    declares: [CONSOLE_OFFICIAL.id, QQ_OFFICIAL.id, WEBSEARCH_OFFICIAL.id],
     defaults: () => ({
       ...base.definition.defaults(),
       displayName: DISPLAY_NAME,
       web: { port, host, theme: 'mint' },
+      batching: { ...base.definition.defaults().batching, quietGapMs: 1200 },
       rounds: { soft: 20, hard: 40 },
       context: { ...base.definition.defaults().context, maxTokens: 128_000, keepRatio: 0.25 },
     }),
@@ -95,6 +143,7 @@ export async function main(): Promise<void> {
         context: () => cfg.context,
         rounds: { ...cfg.rounds },
         worlds,
+        orientationFile: ORIENTATION_ZH_FILE,
         orientationOverrideFile: join(loaded.rootDir, 'prompts', 'ORIENTATION.md'),
         firstTurnDir: join(loaded.rootDir, 'prompts'),
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
@@ -112,7 +161,7 @@ export async function main(): Promise<void> {
     },
   };
 
-  const bundled = [CONSOLE, QQ_OFFICIAL, WEBSEARCH_OFFICIAL] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE_OFFICIAL, QQ_OFFICIAL, WEBSEARCH_OFFICIAL] as WorldDefinition<WorldSection>[];
   const extensions = await loadExtensions(repoRoot(), {
     reserved: bundled.map((w) => w.id),
     reservedProviders: [...providerModules.map((m) => m.id), COO.id, CHATGPT_PROVIDER.id],

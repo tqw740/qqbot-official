@@ -4,6 +4,7 @@
  */
 import { shortTime } from 'cortico/core/util.ts';
 import type { BufferedImageRef } from './group-buffer.ts';
+import { replaceQQFaces, stripQQFaceTags } from './qface-map.ts';
 import type {
   ArkData,
   C2CMessageEvent,
@@ -41,6 +42,22 @@ const MENTION_TAG_RE = /<@([A-Za-z0-9_-]+)>/g;
 const INLINE_AT_RE = /<at\s+(?:id|openid|qq)="([A-Za-z0-9_-]+|all)"\s*\/>/gi;
 const MEMBER_ALIAS_LINE_RE = /^([A-Za-z0-9_-]{4,128})\s*[=:：]\s*(.+)$/;
 const ASCII_ONLY_RE = /^[\x00-\x7F]+$/;
+const FULL_URL_RE = /\bhttps?:\/\/[^\s<>()[\]"'，。！？；：]+/gi;
+const BARE_URL_RE = /(?<![A-Za-z0-9_@/.:-])(?:www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|[A-Za-z0-9-]{2,63}(?:\.[A-Za-z0-9-]{1,63})*\.(?:com|cn|net|org|io|dev|app|top|xyz|cc|tv|me|gov|edu|co|ai|gg|uk|jp|hk|tw|info|biz|vip|icu|site|online|tech|cloud|pro)(?=\/|:|\b)|localhost:\d{2,5}|(?:\d{1,3}\.){3}\d{1,3}:\d{2,5})(?:\/[^\s<>()[\]"'，。！？；：]*)?/gi;
+
+/** Detects HTTP(S) URLs and bare domains/host:port strings likely to be rejected by QQ Official Bot API. */
+export function detectBlockedUrls(text: string): string[] {
+  if (!text) return [];
+  const matches = new Set<string>();
+  const stripped = text.replace(FULL_URL_RE, (m) => {
+    matches.add(m);
+    return ' ';
+  });
+  for (const m of stripped.matchAll(BARE_URL_RE)) {
+    if (m[0]) matches.add(m[0]);
+  }
+  return [...matches];
+}
 
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v.trim().length > 0;
@@ -117,7 +134,7 @@ export function matchesAnyAlias(text: string, aliases: readonly string[]): boole
 export function extractSpokenGroupText(ev: GroupMessageEvent): string {
   const parts: string[] = [];
   if (isNonEmptyString(ev.content)) {
-    const stripped = ev.content.replace(MENTION_TAG_RE, ' ').trim();
+    const stripped = stripQQFaceTags(ev.content).replace(MENTION_TAG_RE, ' ').trim();
     if (stripped) parts.push(stripped);
   }
   for (const att of ev.attachments ?? []) {
@@ -178,7 +195,13 @@ function renderAttachments(
     if (isImageAttachment(att)) {
       const isGif = looksLikeGifAttachment(att);
       if (att.url) collectedImages.push({ url: att.url, isGif });
-      out.push(isGif ? '[图片(GIF)]' : (canUseImages && att.url ? '[图片]' : '[图片]'));
+      if (!canUseImages) {
+        out.push(isGif ? '[图片(GIF，当前模型不支持看图)]' : '[图片（当前模型不支持看图，请勿猜测画面内容）]');
+      } else if (!att.url) {
+        out.push('[图片（缺少链接，无法看图）]');
+      } else {
+        out.push(isGif ? '[图片(GIF，动图无法直接查看)]' : '[图片]');
+      }
       continue;
     }
     if (ct === 'voice' || ct.startsWith('audio/')) {
@@ -207,11 +230,12 @@ function renderMsgElement(
   if (depth > 3) return '';
   const bits: string[] = [];
   if (isNonEmptyString(el.content)) {
-    bits.push(el.content.trim());
+    bits.push(replaceQQFaces(el.content.trim()));
   }
   if (el.ark_data) {
     const ark = renderArkData(el.ark_data);
     if (ark.text) bits.push(ark.text);
+    if (ark.previewUrl) collectedImages.push({ url: ark.previewUrl, isGif: false });
   }
   const attTexts = renderAttachments(el.attachments, canUseImages, collectedImages);
   bits.push(...attTexts);
@@ -277,12 +301,17 @@ export function renderC2CMessage(
     }
   }
 
-  if (ev.message_type === 3 && ev.ark_data) {
+  if (ev.ark_data) {
     const ark = renderArkData(ev.ark_data);
     if (ark.text) parts.push(ark.text);
     if (ark.previewUrl) images.push({ url: ark.previewUrl, isGif: false });
-  } else if (isNonEmptyString(ev.content)) {
-    parts.push(ev.content.trim());
+  }
+  if (isNonEmptyString(ev.content)) {
+    const contentText = replaceQQFaces(ev.content.trim());
+    const arkPrompt = isNonEmptyString(ev.ark_data?.prompt) ? ev.ark_data!.prompt.trim() : '';
+    if (!ev.ark_data || (contentText && contentText !== arkPrompt)) {
+      parts.push(contentText);
+    }
   }
 
   parts.push(...renderAttachments(ev.attachments, opts.canUseImages, images));
@@ -339,17 +368,23 @@ export function renderGroupMessage(
       }
     }
 
-    if (ev.message_type === 3 && ev.ark_data) {
+    if (ev.ark_data) {
       const ark = renderArkData(ev.ark_data);
       if (ark.text) parts.push(ark.text);
       if (ark.previewUrl) images.push({ url: ark.previewUrl, isGif: false });
-    } else if (isNonEmptyString(ev.content)) {
-      const replaced = replaceGroupMentions(ev.content.trim(), ev, selfName, opts.aliasOf, opts.nameOf);
+    }
+    if (isNonEmptyString(ev.content)) {
+      const replaced = replaceQQFaces(
+        replaceGroupMentions(ev.content.trim(), ev, selfName, opts.aliasOf, opts.nameOf),
+      );
+      const arkPrompt = isNonEmptyString(ev.ark_data?.prompt) ? ev.ark_data!.prompt.trim() : '';
       if (isAtEvent && !replaced.includes(`@${selfName}(你)`)) {
         parts.push(`@${selfName}(你)`);
       }
-      parts.push(replaced);
-    } else if (isAtEvent) {
+      if (!ev.ark_data || (replaced && replaced !== arkPrompt)) {
+        parts.push(replaced);
+      }
+    } else if (isAtEvent && !ev.ark_data) {
       parts.push(`@${selfName}(你)`);
     }
 
@@ -438,6 +473,40 @@ export function buildTextPayload(input: OfficialTextMessageInput): SendMessagePa
     ? { msg_type: 2, markdown: { content: combined } }
     : { msg_type: 0, content: combined };
 
+  if (input.msgId) {
+    payload.msg_id = input.msgId;
+    payload.msg_seq = input.msgSeq ?? 1;
+  }
+  if (input.refIdx) {
+    payload.message_reference = { message_id: input.refIdx };
+  }
+  return payload;
+}
+
+/**
+ * Builds a plain-text (`msg_type=0`) fallback payload when QQ rejects Markdown (`msg_type=2`, e.g. 50056).
+ * Individual `@` mentions degrade to readable `@昵称` text because plain-text sends cannot trigger native `@`.
+ */
+export function buildPlainFallbackTextPayload(
+  input: OfficialTextMessageInput,
+  resolveName?: (openId: string) => string | undefined,
+): SendMessagePayload {
+  const labelOf = (id: string) => (id === 'all' ? '@全体成员' : `@${resolveName?.(id) || shortOpenId(id)}`);
+  const prefixTokens: string[] = [];
+
+  if (input.kind === 'group' && input.at?.length) {
+    for (const id of input.at) {
+      prefixTokens.push(labelOf(id));
+    }
+  }
+
+  let body = input.text.trim();
+  if (input.kind === 'group') {
+    body = body.replace(INLINE_AT_RE, (_full, id: string) => labelOf(id.toLowerCase() === 'all' ? 'all' : id));
+  }
+
+  const combined = [...prefixTokens, body].filter(Boolean).join(' ').trim();
+  const payload: SendMessagePayload = { msg_type: 0, content: combined };
   if (input.msgId) {
     payload.msg_id = input.msgId;
     payload.msg_seq = input.msgSeq ?? 1;

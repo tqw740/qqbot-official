@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { GroupMemoryBuffer } from '../src/qq-official/group-buffer.ts';
 import {
+  buildPlainFallbackTextPayload,
   buildTextPayload,
+  detectBlockedUrls,
   extractSpokenGroupText,
   formatMemberAliases,
   matchesAnyAlias,
@@ -10,6 +12,7 @@ import {
   renderC2CMessage,
   renderGroupMessage,
 } from '../src/qq-official/normalize.ts';
+import { replaceQQFaces } from '../src/qq-official/qface-map.ts';
 
 describe('GroupMemoryBuffer', () => {
   it('keeps configurable larger context window, drops expired items, and selects latest non-GIF images', () => {
@@ -173,5 +176,56 @@ describe('normalize (QQ Official API v2)', () => {
     });
     expect(spoken).toBe('晚上吃火锅吗');
     expect(matchesAnyAlias(spoken, aliases)).toBe(false);
+  });
+
+  it('decodes QQ native qface tags, warns non-vision models on images, preserves ark_data with content, and builds plain fallback + URL detection', () => {
+    const superExt = Buffer.from(JSON.stringify({ text: '/爆笑' }), 'utf8').toString('base64');
+    expect(replaceQQFaces('哈哈<faceType=1,faceId="264",ext="e30="> <faceType=4,faceId="",ext="' + superExt + '">')).toBe(
+      '哈哈[表情:捂脸] [超级表情:爆笑]',
+    );
+
+    // Non-vision model receives explicit warning not to guess image content
+    const c2cNoVision = renderC2CMessage(
+      {
+        id: 'C_NV',
+        author: { user_openid: 'U1', username: '阿明' },
+        content: '你看这个 <faceType=1,faceId="179",ext="">',
+        timestamp: '2026-12-30T10:00:00+08:00',
+        ark_data: {
+          ark_name: '分享卡片',
+          prompt: '[分享] 好文章',
+          fields: { title: '好文章', jump_url: 'https://example.com/post', preview: 'https://example.com/p.png' },
+        },
+        attachments: [
+          { content_type: 'image/png', url: 'https://cdn.qq.com/x.png' },
+          { content_type: 'image/gif', url: 'https://cdn.qq.com/y.gif' },
+        ],
+      },
+      { timezone: 'Asia/Shanghai', convLabel: '私聊', canUseImages: false },
+    );
+    expect(c2cNoVision.text).toContain('[表情:doge]');
+    expect(c2cNoVision.text).toContain('[卡片 类型:分享卡片 标题:好文章 链接:https://example.com/post]');
+    expect(c2cNoVision.text).toContain('当前模型不支持看图');
+    expect(c2cNoVision.text).toContain('[图片(GIF，当前模型不支持看图)]');
+
+    // Plain fallback strips Markdown tags and uses readable @nickname
+    const fallback = buildPlainFallbackTextPayload(
+      { kind: 'group', text: '快看 <at id="MEM_B" />', at: ['MEM_A'], msgId: 'M1', msgSeq: 2 },
+      (id) => (id === 'MEM_A' ? '阿离' : id === 'MEM_B' ? '老王' : undefined),
+    );
+    expect(fallback).toEqual({
+      msg_type: 0,
+      content: '@阿离 快看 @老王',
+      msg_id: 'M1',
+      msg_seq: 2,
+    });
+
+    // URL detector catches real URLs / bare domains / localhost:port without flagging filenames or version numbers
+    expect(detectBlockedUrls('看 https://github.com/a/b 或者 bilibili.com 和 localhost:3000')).toEqual([
+      'https://github.com/a/b',
+      'bilibili.com',
+      'localhost:3000',
+    ]);
+    expect(detectBlockedUrls('今天更新了 v2.3.4 版本，看了 PARTNER.md 和 Node.js 代码')).toEqual([]);
   });
 });

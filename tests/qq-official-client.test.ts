@@ -1,12 +1,17 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import {
   formatFriendlyApiError,
+  isMarkdownNotAllowedError,
+  isMsgSeqDuplicateError,
   QQ_ERR_CONTENT_BLOCKED,
+  QQ_ERR_MSG_SEQ_DUPLICATE,
   QQ_ERR_TOKEN_INVALID,
   QQOfficialApiError,
   QQOfficialClient,
 } from '../src/qq-official/client.ts';
+import { QQOfficialGateway } from '../src/qq-official/gateway.ts';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -81,6 +86,51 @@ describe('QQOfficialClient', () => {
       endpoint: 'POST /v2/groups/G1/messages',
     });
     expect(formatFriendlyApiError(err)).toContain('URL');
+
+    const mdErr = new QQOfficialApiError({
+      status: 400,
+      errCode: 50056,
+      message: '不允许发送markdown content',
+      endpoint: 'POST /v2/groups/G1/messages',
+    });
+    expect(isMarkdownNotAllowedError(mdErr)).toBe(true);
+    expect(formatFriendlyApiError(mdErr)).toContain('Markdown');
+
+    const seqErr = new QQOfficialApiError({
+      status: 400,
+      errCode: QQ_ERR_MSG_SEQ_DUPLICATE,
+      message: 'msg_seq duplicate',
+      endpoint: 'POST /v2/users/U1/messages',
+    });
+    expect(isMsgSeqDuplicateError(seqErr)).toBe(true);
+    expect(formatFriendlyApiError(seqErr)).toContain('序号重复');
+  });
+
+  it('settles QQOfficialGateway.start() on handshake timeout instead of hanging indefinitely', async () => {
+    const fakeWs = Object.assign(new EventEmitter(), {
+      readyState: 0,
+      send: vi.fn(),
+      close: vi.fn(),
+      terminate: vi.fn(),
+    });
+    const fakeClient = {
+      getAccessToken: vi.fn(async () => 'tok-1'),
+      getGateway: vi.fn(async () => ({ url: 'wss://gateway.test/ws' })),
+      invalidateToken: vi.fn(),
+    } as unknown as QQOfficialClient;
+
+    const gw = new QQOfficialGateway({
+      client: fakeClient,
+      handshakeTimeoutMs: 40,
+      reconnectBaseMs: 60_000,
+      createWebSocket: () => fakeWs as never,
+    });
+
+    await gw.start();
+    expect(gw.state).toBe('error');
+    expect(gw.lastError).toContain('handshake timeout');
+    expect(fakeWs.terminate).toHaveBeenCalledTimes(1);
+    await gw.stop();
   });
 
   it('uploads small media via direct file_data and falls back to 4-step chunked upload when needed', async () => {

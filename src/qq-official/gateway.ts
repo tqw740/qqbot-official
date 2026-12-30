@@ -24,6 +24,7 @@ export interface QQOfficialGatewayOptions {
   log?: Logger;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  handshakeTimeoutMs?: number;
   dedupMaxSize?: number;
   createWebSocket?: (url: string) => WebSocket;
 }
@@ -31,6 +32,7 @@ export interface QQOfficialGatewayOptions {
 const NON_RESUMABLE_CLOSE_CODES = new Set([4004, 4006, 4007, 4009, 4010, 4011, 4012, 4013, 4014]);
 const AUTH_FAILURE_CLOSE_CODE = 4004;
 const DEFAULT_DEDUP_MAX = 4096;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 
 export class QQOfficialGateway {
   private readonly client: QQOfficialClient;
@@ -38,6 +40,7 @@ export class QQOfficialGateway {
   private readonly log: Logger;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly handshakeTimeoutMs: number;
   private readonly dedupMaxSize: number;
   private readonly createWebSocket: (url: string) => WebSocket;
 
@@ -65,6 +68,7 @@ export class QQOfficialGateway {
     this.log = opts.log ?? nullLogger();
     this.reconnectBaseMs = opts.reconnectBaseMs ?? 1500;
     this.reconnectMaxMs = opts.reconnectMaxMs ?? 30_000;
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.dedupMaxSize = opts.dedupMaxSize ?? DEFAULT_DEDUP_MAX;
     this.backoffMs = this.reconnectBaseMs;
     this.createWebSocket = opts.createWebSocket ?? ((url) => new WebSocket(url));
@@ -129,7 +133,12 @@ export class QQOfficialGateway {
     if (this.stopped) return;
     await new Promise<void>((resolve) => {
       let settled = false;
+      let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
       const settle = () => {
+        if (handshakeTimer) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = undefined;
+        }
         if (!settled) {
           settled = true;
           resolve();
@@ -138,6 +147,23 @@ export class QQOfficialGateway {
 
       const ws = this.createWebSocket(url);
       this.ws = ws;
+
+      if (this.handshakeTimeoutMs > 0) {
+        handshakeTimer = setTimeout(() => {
+          if (settled || this.stopped || this.ws !== ws) return;
+          this.ws = undefined;
+          if (this.heartbeatTimer) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = undefined;
+          }
+          this.state = 'error';
+          this.lastError = `WS handshake timeout (${this.handshakeTimeoutMs}ms)`;
+          this.log.warn('QQ 官方网关握手超时，转入后台重连', { timeoutMs: this.handshakeTimeoutMs });
+          try { ws.terminate(); } catch { /* ignore */ }
+          settle();
+          this.scheduleReconnect();
+        }, this.handshakeTimeoutMs);
+      }
 
       ws.on('open', () => {
         if (this.stopped || this.ws !== ws) {

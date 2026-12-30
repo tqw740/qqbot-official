@@ -355,7 +355,7 @@ export function chatgptEntry(model = CHATGPT.model) {
   return {
     kind: CHATGPT_MODULE,
     baseUrl: siteOf(CHATGPT, 'cn').baseUrl,
-    spec: { model, thinking: true, reasoningEffort: 'high', maxTokens: 8192 },
+    spec: { model, thinking: true, reasoningEffort: 'low', maxTokens: 8192 },
     multimodal: (CHATGPT.vision ?? []).includes(model),
     pricing: [],
     options: {},
@@ -368,7 +368,7 @@ export function vendorEntry(v: Vendor, model = v.model, region: Region = 'cn') {
     kind: 'coo',
     baseUrl: siteOf(v, region).baseUrl,
     secret: v.secret,
-    spec: { model, thinking: true, reasoningEffort: v.defaultEffort ?? 'high', maxTokens: 8192 },
+    spec: { model, thinking: true, reasoningEffort: v.defaultEffort ?? 'low', maxTokens: 8192 },
     multimodal: (v.vision ?? []).includes(model),
     pricing: [],
     options: {},

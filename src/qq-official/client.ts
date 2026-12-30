@@ -30,9 +30,23 @@ const MAX_SERVER_RETRIES = 2;
 export const QQ_ERR_TOKEN_INVALID = 40011027;
 export const QQ_ERR_CONTENT_BLOCKED = 40034006;
 export const QQ_ERR_CONTENT_INTERCEPTED = 40054017;
+export const QQ_ERR_MSG_SEQ_DUPLICATE = 40054005;
+export const QQ_ERR_MARKDOWN_NOT_ALLOWED = new Set([50056, 40034029]);
 export const QQ_ERR_URL_NOT_ALLOWED = new Set([304003, 40034028, 40034103, 40054010]);
 export const QQ_ERR_PASSIVE_EXPIRED = new Set([304027, 304103, 40034005, 40034036, 40034128]);
 export const QQ_ERR_PROACTIVE_DISABLED = new Set([40034035, 40034102, 40034105, 40054013, 40073004]);
+
+export function isMarkdownNotAllowedError(err: unknown): boolean {
+  if (!(err instanceof QQOfficialApiError)) return false;
+  if (err.errCode !== undefined && QQ_ERR_MARKDOWN_NOT_ALLOWED.has(err.errCode)) return true;
+  return /不允许发送\s*markdown|markdown.*not\s*allowed|not\s*allowed.*markdown/i.test(err.message);
+}
+
+export function isMsgSeqDuplicateError(err: unknown): boolean {
+  if (!(err instanceof QQOfficialApiError)) return false;
+  if (err.errCode === QQ_ERR_MSG_SEQ_DUPLICATE) return true;
+  return /msg_seq|重复发送|duplicate/i.test(err.message);
+}
 
 export class QQOfficialApiError extends Error {
   readonly status: number;
@@ -96,6 +110,12 @@ export function formatFriendlyApiError(err: unknown): string {
   }
   if (code !== undefined && QQ_ERR_URL_NOT_ALLOWED.has(code)) {
     return `平台拒绝发送链接 (${code})：QQ 官方机器人不允许发送未报备 URL，请去掉网址或改用文字描述后重试。`;
+  }
+  if (isMarkdownNotAllowedError(err)) {
+    return `平台拒绝发送原生 Markdown (${code ?? err.status})：当前机器人未开通 Markdown 权限，请改发纯文本消息。`;
+  }
+  if (code === QQ_ERR_MSG_SEQ_DUPLICATE) {
+    return `平台判定消息序号重复 (${code})：同一条被动回复的 msg_seq 已使用，可换用最新消息或稍后重试。`;
   }
   if (code !== undefined && QQ_ERR_PASSIVE_EXPIRED.has(code)) {
     return `被动回复已过期或超过回复次数上限 (${code})，当前消息无法继续回复。`;

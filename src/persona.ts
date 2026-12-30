@@ -32,28 +32,20 @@ export const PARTNER_FILE = 'PARTNER.md';
 /** The workspace directory for details about the person that PARTNER.md leaves out; Coo reads them when needed. */
 export const PARTNER_DIR = 'partner';
 /** Heads the partner segment: the segment is the whole file on every request, so its length is paid each time. */
-export const PARTNER_NOTE = `${PARTNER_FILE} in your workspace, below, is read in full on every request. Keep it a short, distilled portrait `
-  + `of the person: merge or drop what is outdated. Put stories, logs and longer notes in files under ${PARTNER_DIR}/ and read them `
-  + 'when needed.';
+export const PARTNER_NOTE = `下面附带的是你工作区里的 ${PARTNER_FILE}，每次请求都会全文读入。请保持它精炼，只记关于朋友的核心印象和重要偏好，过时的及时合并或删掉；细节故事和较长记录放进 ${PARTNER_DIR}/ 目录里按需查阅。`;
 /** The workspace file for what Coo promised and what it left unfinished. */
 export const TODO_FILE = 'todo.md';
 /** The workspace directory for what Coo has set aside; the prefix listing shows it as one line. */
 export const ARCHIVE_DIR = 'archive';
 /** Goes into the prefix right before the workspace listing, where the file names are all Coo sees of its files. */
 export const MEMORY_NOTE = [
-  'How you keep your workspace:',
-  '- One subject per file, named for what it holds, specific enough that the name alone tells you whether to open it '
-    + '(partner/food-likes-and-dislikes.md, not partner/notes2.md).',
-  '- Before starting a file, look for one on the same subject with glob_files or grep_files and change that one. '
-    + 'When a fact changes, rewrite it where it stands; delete what is no longer true.',
-  '- When two files turn out to hold the same thing, merge them into one there and then and delete the other.',
-  `- What you promised the person and what you left unfinished go in ${TODO_FILE}, each with the date it came up; `
-    + 'for one due at a set time, also set an alarm. Take an entry out once it is done.',
-  '- Anything tied to a time has its date in the name: a running log one file per month (log/2026-10.md), one day\'s events by the day. '
-    + 'Inside files, write dates as dates (2026-11-09), not "today" or "tomorrow": you will read them on another day. '
-    + 'Each batch of new events comes with its date.',
-  `- When a file grows long, move its older lines into ${ARCHIVE_DIR}/ with move_file (offset and limit); move finished files `
-    + `and folders there whole. ${ARCHIVE_DIR}/ shows below as one line, and grep_files still searches it.`,
+  '工作区记忆整理约定：',
+  '- 一个主题一个文件，文件名要一眼看出里面装了什么（比如 partner/food-likes.md，不要叫 notes2.md）。',
+  '- 新建文件前先用 glob_files 或 grep_files 找找有没有同主题的旧文件，优先原地更新；事实变了直接改掉或删掉旧的。',
+  '- 发现两份文件记的是同一件事时，顺手合并并删掉多余的那份。',
+  `- 答应朋友的事或还没做完的事记在 ${TODO_FILE}，写上提出日期，做完了就删掉。`,
+  '- 跟时间相关的记录把日期写进文件名（比如 log/2026-12.md）；文件内容里写具体日期（如 2026-12-30），不要写“今天”“明天”，因为隔天再读会乱。每批新事件都会自带日期。',
+  `- 文件变长时用 move_file（带 offset 和 limit）把旧内容挪进 ${ARCHIVE_DIR}/；完结的文件或文件夹可整份挪过去。前缀清单里 ${ARCHIVE_DIR}/ 只折成一行，grep_files 依然能搜到它。`,
 ].join('\n');
 /** Commits of Coo's own writes. */
 export const AUTHOR_COO: GitAuthor = { name: 'coo', email: 'coo@persona.local' };
@@ -133,9 +125,9 @@ ${readTextFile(join(dir, name))}`, 'utf8');
   return moved;
 }
 
-const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
-/** `YYYY-MM-DD Ddd` and `HH:MM` of an event's `ts`, in the offset it carries: the deployment's local time. */
+/** `YYYY-MM-DD 周X` and `HH:MM` of an event's `ts`, in the offset it carries: the deployment's local time. */
 function wallClock(ts: string): { day: string; time: string } {
   const day = ts.slice(0, 10);
   const [y, m, d] = day.split('-').map(Number);
@@ -145,6 +137,8 @@ function wallClock(ts: string): { day: string; time: string } {
 /**
  * The line that opens a delivered batch: how many external events it holds and when they happened, from the
  * earliest to the latest `ts` (delivery order is not time order), with the date on every batch.
+ * Keeps Cormini's `[system] <n> 条新事件,<when>。` shape (ASCII comma + Chinese period) so `handoffNote.ts`
+ * strips delivery-count notices during context handoff.
  */
 export function deliveryLine(events: readonly EventEnvelope[]): string {
   const times = events.map((e) => e.ts).sort((a, b) => Date.parse(a) - Date.parse(b));
@@ -152,7 +146,7 @@ export function deliveryLine(events: readonly EventEnvelope[]): string {
   const last = wallClock(times[times.length - 1]!);
   const when = first.day !== last.day ? `${first.day} ${first.time} – ${last.day} ${last.time}`
     : first.time === last.time ? `${first.day} ${first.time}` : `${first.day} ${first.time}–${last.time}`;
-  return `[system] ${events.length} new event${events.length === 1 ? '' : 's'}, ${when}.`;
+  return `[system] ${events.length} 条新事件,${when}。`;
 }
 
 /** Coo's Persona class on `Base`, Cormini as the staged Cortico has it. */
@@ -177,7 +171,13 @@ export function coopanionPersona(Base: typeof Cormini) {
     protected override partnerDoc(): string {
       return `${PARTNER_NOTE}
 
-${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
+${super.partnerDoc() || `(${PARTNER_FILE} 目前为空。)`}`;
+    }
+
+    protected override prefixWorkspaceListing(): string {
+      const base = super.prefixWorkspaceListing();
+      if (base === 'Your workspace is empty.') return '你的工作区目前为空。';
+      return base.replace(/^Files in your workspace:\n/, '工作区现有文件：\n');
     }
 
     protected override memoryNote(): string {
@@ -244,16 +244,16 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
     }
 
     protected override openingNotice(reason: SessionOpeningReason): string {
-      return reason === 'restarted' ? '[system] The app restarted; the session carries on.' : '[system] The session has started.';
+      return reason === 'restarted' ? '[system] 进程重启，session 已续上。' : '[system] session 已开始。';
     }
 
     protected override worldLifecycleNotice(event: WorldLifecycleEvent): string {
-      if (event.kind === 'start-failed') return `[system] The World "${event.label}" failed to start and is not running this time: ${event.reason}`;
-      if (event.kind === 'failed') return `[system] The World "${event.label}" hit an error while running and was turned off; it is not running this time: ${event.reason}`;
+      if (event.kind === 'start-failed') return `[system] 模块「${event.label}」启动失败，本次运行暂不可用：${event.reason}`;
+      if (event.kind === 'failed') return `[system] 模块「${event.label}」运行中出错并已停用，本次运行暂不可用：${event.reason}`;
       const what = event.kind === 'visibility'
-        ? (event.visible ? 'is visible to you again' : 'is hidden from you; its events no longer reach you')
-        : event.kind === 'mounted' ? 'is on' : event.kind === 'unmounted' ? 'is off' : 'restarted';
-      return `[system] The World "${event.label}" ${what}.`;
+        ? (event.visible ? '重新对你可见' : '已对你隐藏，它的事件暂不再送到你这里')
+        : event.kind === 'mounted' ? '已启用' : event.kind === 'unmounted' ? '已停用' : '已重启';
+      return `[system] 模块「${event.label}」${what}。`;
     }
 
     protected override deliveryNotice(externals: EventEnvelope[]): string {
@@ -261,38 +261,36 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
     }
 
     protected override pressureNote(): string {
-      return '[system] A handoff is coming. It clears everything above; the latest stretch is written into a handoff note for the new session. '
-        + 'Whatever from long before you are still following or still mean to do, write it into a file now; soon the context will be gone.';
+      return '[system] 很快要进行上下文交接，上面较早的对话记录会被清空，最近的一段会整理成交接笔记带进新会话。'
+        + '如果还有前面聊到但没落盘的重要事项，请现在顺手写进工作区文件。';
     }
 
     override onStallsRecovered({ count, quietMs }: { count: number; quietMs: number }): string | null {
       if (count < 2) return null;
-      const span = quietMs >= 60_000 ? `about ${Math.round(quietMs / 60_000)} min` : `about ${Math.round(quietMs / 1000)} s`;
-      return `[system] You got stuck ${count} times and could not speak for ${span}; it was not your choice. You can speak again now.`;
+      const span = quietMs >= 60_000 ? `约 ${Math.round(quietMs / 60_000)} 分钟` : `约 ${Math.round(quietMs / 1000)} 秒`;
+      return `[system] 刚刚连续卡顿了 ${count} 次，有 ${span} 没能正常发言（不是你的问题），现在已经恢复。`;
     }
 
     protected override handoffNoteLines(): string[] {
       return [
-        '[system] The handoff is done. The context before it is cleared; the files in your workspace are all still there. ',
-        `The stretch before the clear is written up as a handoff note, delivered with this batch and saved in ${this.lastHandoffFile ?? 'handoffs/'}: `,
-        'it comes in parts by time, only parts with content are sent; "the latest stretch" leads into now, "the earlier stretch" is only for reference. ',
-        'Only the latest stretch keeps what your speaking tools were called with and their receipts. ',
-        'What a call was given is what you meant to say; whether the person saw it is in the receipt and the events after it. ',
-        'Carry on with the current topic or action naturally, with no need to remark on the pause, the clear or the handoff. Old lines and folded fragments are not models for wording or length. ',
-        'Never call a speaking tool with empty content; nothing would show. ',
-        'To say something, put it straight into the call. If you have nothing to say this turn, call end_turn.',
+        '[system] 上下文交接已完成，之前的对话已清空，工作区里的文件都还在。',
+        `交接前的对话整理成了交接笔记，随本批一起送达并保存在 ${this.lastHandoffFile ?? 'handoffs/'}：`,
+        '笔记按时间分成「最近的一段」和「更早的一段」，只发送非空部分；「最近的一段」紧接当下，「更早的一段」仅作参考。',
+        '只有「最近的一段」保留了发言工具的调用参数和回执；对方是否真正看到以回执和后续事件为准。',
+        '请直接自然延续当前话题，不需要提及清空、暂停或交接；旧行和折叠片段不是措辞或长度的示范。',
+        '不要用空内容调用发言工具。要说话就直接写进工具参数；这轮没啥要说就调用 end_turn。',
       ];
     }
 
     protected override softCapHint(): string | null {
-      return '[system] You have taken many steps in a row this turn. Finish what is in hand, then call end_turn.';
+      return '[system] 这一轮连续操作已经比较多步了，收尾后请调用 end_turn。';
     }
 
     protected override prefixFolds(): Array<{ prefix: string; line: (n: number) => string }> {
       return [
-        { prefix: 'handoffs/', line: (n) => `handoffs/ (${n} handoff notes; list_files with dir handoffs lists them all)` },
-        { prefix: 'blobs/', line: (n) => `blobs/ (${n} binary files; list_files with dir blobs lists them all, read_file shows an image)` },
-        { prefix: `${ARCHIVE_DIR}/`, line: (n) => `${ARCHIVE_DIR}/ (${n} archived files; list_files with dir ${ARCHIVE_DIR} lists them all)` },
+        { prefix: 'handoffs/', line: (n) => `handoffs/（${n} 份交接笔记；list_files 指定 dir="handoffs" 可列全）` },
+        { prefix: 'blobs/', line: (n) => `blobs/（${n} 份二进制文件；list_files 指定 dir="blobs" 可列全，read_file 可看图）` },
+        { prefix: `${ARCHIVE_DIR}/`, line: (n) => `${ARCHIVE_DIR}/（${n} 份归档文件；list_files 指定 dir="${ARCHIVE_DIR}" 可列全）` },
       ];
     }
   };

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import { nullLogger } from 'cortico/core/util.ts';
-import type { QQOfficialClient } from '../src/qq-official/client.ts';
+import { QQOfficialApiError, type QQOfficialClient } from '../src/qq-official/client.ts';
 import { computeTypingDelayMs, QQ_OFFICIAL_DEFAULTS, QQOfficialWorld } from '../src/qq-official/world.ts';
 import type { SendMessagePayload } from '../src/qq-official/types.ts';
 
@@ -317,18 +317,18 @@ describe('QQOfficialWorld + PushHttpServer', () => {
   });
 
   it('supports dynamic typing delay, same-sender @ burst follow-up, sticky group follow-up cap, name wake, aliases, and sticker listing', async () => {
-    // 1. Dynamic typing delay scales cleanly by text length and bubble index
+    // 1. Dynamic typing delay keeps step 0 snappy and scales subsequent bubbles cleanly
     const shortFirst = computeTypingDelayMs({ kind: 'text', text: '？' }, 0, () => 0.5);
     const longFirst = computeTypingDelayMs({ kind: 'text', text: '这是一个稍微长一点的认真解答，字数超过四十个字应该会停顿更久一点才对' }, 0, () => 0.5);
     const burstSecond = computeTypingDelayMs({ kind: 'text', text: '你认真的吗' }, 1, () => 0.5);
     const stickerOnly = computeTypingDelayMs({ kind: 'image' }, 0, () => 0.5);
-    expect(shortFirst).toBeGreaterThanOrEqual(600);
+    expect(shortFirst).toBeGreaterThanOrEqual(100);
     expect(shortFirst).toBeLessThan(longFirst);
-    expect(longFirst).toBeLessThanOrEqual(3000);
-    expect(burstSecond).toBeGreaterThanOrEqual(550);
-    expect(burstSecond).toBeLessThanOrEqual(2000);
-    expect(stickerOnly).toBeGreaterThanOrEqual(700);
-    expect(stickerOnly).toBeLessThanOrEqual(1400);
+    expect(longFirst).toBeLessThanOrEqual(550);
+    expect(burstSecond).toBeGreaterThanOrEqual(400);
+    expect(burstSecond).toBeLessThanOrEqual(1400);
+    expect(stickerOnly).toBeGreaterThanOrEqual(150);
+    expect(stickerOnly).toBeLessThanOrEqual(350);
 
     // 2. Setup world with temporary stickers dir and persist hook
     const stickersDir = mkdtempSync(join(tmpdir(), 'qqbot-stickers-'));
@@ -477,6 +477,178 @@ describe('QQOfficialWorld + PushHttpServer', () => {
       expect(incoming()[4]!.event.text).toContain('this is so cool');
     } finally {
       rmSync(stickersDir, { recursive: true, force: true });
+    }
+  });
+
+  it('restores passiveAnchors and msg_seq across restarts, preserves slots on 4xx, guards URLs, falls back on 50056, and exposes live qq_context', async () => {
+    const stickersDir = mkdtempSync(join(tmpdir(), 'qqbot-live-stickers-'));
+    try {
+      const { host, pushed } = makeMockHost();
+      const { client, sent } = makeMockClient();
+      let nowMs = Date.parse('2026-12-30T14:00:00+08:00');
+      const fakeGw = {
+        state: 'online' as const,
+        lastError: '',
+        botUser: { id: 'BOT_1', username: 'Coo' },
+        onDispatch: vi.fn(),
+        onReady: vi.fn(),
+        start: vi.fn(async () => {}),
+        stop: vi.fn(async () => {}),
+      };
+
+      const world1 = new QQOfficialWorld(
+        { ...QQ_OFFICIAL_DEFAULTS, pushEnabled: false, aiProactive: false, memberAliases: 'MEM_1=阿明' },
+        { client, gateway: fakeGw as never, pauseMs: 0, now: () => nowMs, stickersDir },
+      );
+      activeWorlds.push(world1);
+      await world1.start(host);
+
+      // Incoming group @ in a brand-new group includes full group_openid on delivered line
+      world1.handleDispatch({
+        t: 'GROUP_AT_MESSAGE_CREATE',
+        d: {
+          id: 'G_IN_RESTART_1',
+          group_openid: 'GRP_NEW_999',
+          author: { member_openid: 'MEM_1' },
+          content: '测试新群',
+          timestamp: new Date(nowMs).toISOString(),
+        },
+      });
+      await flushQueue();
+      expect(pushed[0]!.event.text).toContain('group:GRP_NEW_999');
+
+      const sendTool1 = world1.tools().find((t) => t.name === 'qq_send')!;
+
+      // Pre-send URL guard blocks locally without hitting client.sendMessage or consuming slots
+      const urlBlocked = await sendTool1.handler(
+        { reply_to: '#1', messages: ['看这里 https://github.com/tqw740/qqbot-official'] },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(urlBlocked)).toContain('[send blocked]');
+      expect(sent).toHaveLength(0);
+
+      // Multi-bubble reply_to infers target automatically without explicit `to`
+      const burstRes = await sendTool1.handler(
+        { reply_to: '#1', messages: ['第一条', '第二条'] },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(burstRes)).toContain('[sent #');
+      expect(sent).toHaveLength(2);
+      expect(sent[0]!.payload.msg_seq).toBe(1);
+      expect(sent[1]!.payload.msg_seq).toBe(2);
+
+      // Simulate restart: new world instance rebuilt from the SAME EventStore 5 minutes later
+      await world1.stop();
+      nowMs += 5 * 60_000;
+      writeFileSync(join(stickersDir, '摸鱼.png'), Buffer.from([1, 2, 3]));
+
+      const world2 = new QQOfficialWorld(
+        { ...QQ_OFFICIAL_DEFAULTS, pushEnabled: false, aiProactive: false, memberAliases: 'MEM_1=阿明' },
+        { client, gateway: fakeGw as never, pauseMs: 0, now: () => nowMs, stickersDir },
+      );
+      activeWorlds.push(world2);
+      await world2.start(host);
+
+      // qq_context dynamically reflects newly added stickers, restored group name, and remaining slots (5 - 2 = 3)
+      const ctxTool = world2.tools().find((t) => t.name === 'qq_context')!;
+      const ctxText = String(await ctxTool.handler({}, { role: 'main', log: nullLogger() }));
+      expect(ctxText).toContain('group:GRP_NEW_999');
+      expect(ctxText).toContain('余 3 次');
+      expect(ctxText).toContain('mem:blobs/stickers/摸鱼.png');
+
+      // After restart, sending WITHOUT reply_to succeeds via restored passiveAnchors and continues at msg_seq=3!
+      const sendTool2 = world2.tools().find((t) => t.name === 'qq_send')!;
+      const afterRestart = await sendTool2.handler(
+        { to: 'group:GRP_NEW_999', text: '重启后补一句' },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(afterRestart)).toContain('[sent #');
+      expect(sent).toHaveLength(3);
+      expect(sent[2]!.payload.msg_id).toBe('G_IN_RESTART_1');
+      expect(sent[2]!.payload.msg_seq).toBe(3);
+
+      // Simulate 50056 Markdown rejection -> auto fallback to msg_type=0 plain @阿明 on the same msg_seq=4
+      const origSend = client.sendMessage as unknown as ReturnType<typeof vi.fn>;
+      origSend.mockImplementationOnce(async () => {
+        throw new QQOfficialApiError({
+          status: 400,
+          errCode: 50056,
+          message: '不允许发送markdown content',
+          endpoint: 'POST /v2/groups/GRP_NEW_999/messages',
+        });
+      });
+      const mdRes = await sendTool2.handler(
+        { to: 'group:GRP_NEW_999', text: '出来玩', at: ['MEM_1'] },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(mdRes)).toContain('[sent #');
+      expect(sent[3]!.payload).toEqual({
+        msg_type: 0,
+        content: '@阿明 出来玩',
+        msg_id: 'G_IN_RESTART_1',
+        msg_seq: 4,
+      });
+
+      // Simulate 4xx content blocked -> does NOT burn msg_seq=5, so retry succeeds on msg_seq=5!
+      origSend.mockImplementationOnce(async () => {
+        throw new QQOfficialApiError({
+          status: 400,
+          errCode: 40034006,
+          message: '内容违规',
+          endpoint: 'POST /v2/groups/GRP_NEW_999/messages',
+        });
+      });
+      const blockedRes = await sendTool2.handler(
+        { to: 'group:GRP_NEW_999', text: '违规句' },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(blockedRes)).toContain('[send failed]');
+
+      const retryRes = await sendTool2.handler(
+        { to: 'group:GRP_NEW_999', text: '温和重说' },
+        { role: 'main', log: nullLogger() },
+      );
+      expect(String(retryRes)).toContain('[sent #');
+      expect(sent[4]!.payload.msg_seq).toBe(5);
+    } finally {
+      rmSync(stickersDir, { recursive: true, force: true });
+    }
+  });
+
+  it('respects QQ_PUSH_HOST env var even when config has default pushHost', async () => {
+    const prev = process.env.QQ_PUSH_HOST;
+    process.env.QQ_PUSH_HOST = '0.0.0.0';
+    try {
+      const { host } = makeMockHost();
+      const { client } = makeMockClient();
+      const world = new QQOfficialWorld(
+        {
+          ...QQ_OFFICIAL_DEFAULTS,
+          pushEnabled: true,
+          pushHost: QQ_OFFICIAL_DEFAULTS.pushHost,
+          pushPort: 0,
+          pushToken: 'tok-push',
+        },
+        {
+          client,
+          gateway: {
+            state: 'online',
+            lastError: '',
+            botUser: { id: 'BOT_1', username: 'Coo' },
+            onDispatch: vi.fn(),
+            onReady: vi.fn(),
+            start: vi.fn(async () => {}),
+            stop: vi.fn(async () => {}),
+          } as never,
+          pauseMs: 0,
+        },
+      );
+      activeWorlds.push(world);
+      await world.start(host);
+      expect(world.webUi('zh').lamps?.[1]?.hint).toContain('http://0.0.0.0:');
+    } finally {
+      if (prev === undefined) delete process.env.QQ_PUSH_HOST;
+      else process.env.QQ_PUSH_HOST = prev;
     }
   });
 });

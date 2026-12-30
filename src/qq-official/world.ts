@@ -30,6 +30,8 @@ import { describeTools, type DeepPartial, type WorldDefinition, type WorldSectio
 import {
   DEFAULT_API_BASE_URL,
   formatFriendlyApiError,
+  isMarkdownNotAllowedError,
+  isMsgSeqDuplicateError,
   QQOfficialClient,
   SANDBOX_API_BASE_URL,
 } from './client.ts';
@@ -43,7 +45,9 @@ import {
 } from './image-download.ts';
 import {
   buildMediaPayload,
+  buildPlainFallbackTextPayload,
   buildTextPayload,
+  detectBlockedUrls,
   extractSpokenGroupText,
   formatMemberAliases,
   matchesAnyAlias,
@@ -89,7 +93,11 @@ export interface TypingStepHint {
   text?: string;
 }
 
-/** Computes a human-like typing pause before sending each bubble (short replies snap quickly, longer text pauses naturally). */
+/**
+ * Computes a human-like typing pause before sending each bubble.
+ * Step 0 keeps delay minimal because LLM generation already provides natural response latency;
+ * subsequent burst bubbles (stepIndex > 0) pause slightly longer so multi-bubble pacing reads smoothly.
+ */
 export function computeTypingDelayMs(
   step: TypingStepHint,
   stepIndex: number,
@@ -98,16 +106,16 @@ export function computeTypingDelayMs(
   const r = Math.min(1, Math.max(0, random()));
   if (step.kind === 'image') {
     return stepIndex === 0
-      ? Math.round(700 + r * 700)
-      : Math.round(500 + r * 600);
+      ? Math.round(150 + r * 200)
+      : Math.round(350 + r * 400);
   }
   const len = (step.text ?? '').trim().length;
   if (stepIndex === 0) {
-    const base = 500 + Math.min(len, 45) * 45 + r * 500;
-    return Math.round(Math.min(3000, Math.max(600, base)));
+    const base = 80 + Math.min(len, 45) * 8 + r * 120;
+    return Math.round(Math.min(550, Math.max(100, base)));
   }
-  const base = 450 + Math.min(len, 35) * 38 + r * 450;
-  return Math.round(Math.min(2000, Math.max(550, base)));
+  const base = 350 + Math.min(len, 35) * 24 + r * 300;
+  return Math.round(Math.min(1400, Math.max(400, base)));
 }
 
 export interface QQOfficialConfigSection extends WorldSection {
@@ -224,7 +232,7 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
       to: {
         type: 'string',
         description:
-          'Target conversation: "group:<group_openid>" or "private:<user_openid>". Optional only for a single message when reply_to is given.',
+          'Target conversation: "group:<group_openid>" or "private:<user_openid>". Optional when reply_to is given.',
       },
       text: {
         type: 'string',
@@ -277,9 +285,22 @@ const QQ_SET_ALIAS_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+const QQ_CONTEXT_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'qq_context',
+  description:
+    'Read live QQ bot status: current bot identity, known group/private conversations with full OpenIDs and remaining passive reply slots, saved member aliases, and available stickers in blobs/stickers/. Use this when checking newly joined chats, newly saved stickers, or updated aliases.',
+  tags: ['read', 'snapshot'],
+  parameters: {
+    type: 'object',
+    properties: {},
+    required: [],
+  },
+};
+
 export const QQ_OFFICIAL_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   QQ_SEND_DECL,
   QQ_SET_ALIAS_DECL,
+  QQ_CONTEXT_DECL,
   ...OFFICIAL_HISTORY_TOOL_DECLS,
 ];
 
@@ -606,7 +627,11 @@ export class QQOfficialWorld implements World {
   }
 
   private resolvedPushHost(): string {
-    return (this.cfg.pushHost || process.env.QQ_PUSH_HOST || '127.0.0.1').trim();
+    const envHost = (process.env.QQ_PUSH_HOST || '').trim();
+    if (envHost && (!this.cfg.pushHost || this.cfg.pushHost === QQ_OFFICIAL_DEFAULTS.pushHost)) {
+      return envHost;
+    }
+    return (this.cfg.pushHost || envHost || QQ_OFFICIAL_DEFAULTS.pushHost).trim();
   }
 
   private resolvedPushPort(): number {
@@ -766,19 +791,21 @@ export class QQOfficialWorld implements World {
     });
 
     this.nameByOpenId.set(rendered.senderId, rendered.senderName);
-    const blobs = host.modelFacts.accepts('image/png')
-      ? await this.downloadIncomingImages(
-        rendered.images.map((img) => img.url),
-        `c2c-${shortId}`,
-      )
-      : [];
+    const nonGifImageUrls = rendered.images.filter((img) => !img.isGif).map((img) => img.url);
+    const downloaded = host.modelFacts.accepts('image/png') && nonGifImageUrls.length > 0
+      ? await this.downloadIncomingImages(nonGifImageUrls, `c2c-${shortId}`)
+      : { blobs: [] as BlobInput[], failedCount: 0 };
+
+    const deliveredText = downloaded.failedCount > 0
+      ? `${rendered.text}\n[提示：有 ${downloaded.failedCount} 张图片下载失败，未附带画面，切勿猜测图里内容]`
+      : rendered.text;
 
     const env = await host.pushEvent(
       {
         type: 'qq.message',
         ts: nowIso(this.timezone, new Date(rendered.timestampMs)),
         source: this.id,
-        text: rendered.text,
+        text: deliveredText,
         senderKey: rendered.senderId,
         meta: {
           short_id: shortId,
@@ -788,7 +815,7 @@ export class QQOfficialWorld implements World {
           sender_name: rendered.senderName,
           conv,
         },
-        ...(blobs.length ? { blobs } : {}),
+        ...(downloaded.blobs.length ? { blobs: downloaded.blobs } : {}),
       },
       { trigger: 'debounce' },
     );
@@ -896,7 +923,7 @@ export class QQOfficialWorld implements World {
     const shortId = this.nextShortId++;
     const rendered = renderGroupMessage(ev, isAtEvent, {
       timezone: this.timezone,
-      convLabel,
+      convLabel: this.deliveredConvLabel(conv),
       shortId,
       selfName,
       aliasOf: (oid) => this.aliasOf(oid),
@@ -919,18 +946,24 @@ export class QQOfficialWorld implements World {
     } else if (wakeReason === 'name') {
       segments.push('[提示：这条群消息提到了你的名字或外号（未直接 @ 你）；如果确实在叫你再简短回应，否则直接调用 end_turn 保持安静]');
     }
-    const fullText = segments.join('\n');
 
     const blobs: BlobInput[] = [];
+    let failedImages = 0;
     if (host.modelFacts.accepts('image/png')) {
-      const ctxBlobs = await this.downloadIncomingImages(context.imageUrls, `grp-ctx-${shortId}`);
-      const curBlobs = await this.downloadIncomingImages(
-        rendered.images.map((img) => img.url),
-        `grp-${shortId}`,
-      );
-      blobs.push(...ctxBlobs, ...curBlobs);
+      const curUrls = rendered.images.filter((img) => !img.isGif).map((img) => img.url);
+      const [ctxDl, curDl] = await Promise.all([
+        this.downloadIncomingImages(context.imageUrls, `grp-ctx-${shortId}`),
+        this.downloadIncomingImages(curUrls, `grp-${shortId}`),
+      ]);
+      blobs.push(...ctxDl.blobs, ...curDl.blobs);
+      failedImages = ctxDl.failedCount + curDl.failedCount;
     }
+    if (failedImages > 0) {
+      segments.push(`[提示：有 ${failedImages} 张图片下载失败，未附带画面，切勿猜测图里内容]`);
+    }
+    const fullText = segments.join('\n');
 
+    const groupName = this.knownGroups.get(ev.group_openid)?.name || undefined;
     const env = await host.pushEvent(
       {
         type: 'qq.message',
@@ -944,6 +977,7 @@ export class QQOfficialWorld implements World {
           ref_idx: readSceneExt(ev.message_scene, 'msg_idx'),
           sender_id: rendered.senderId,
           sender_name: rendered.senderName,
+          ...(groupName ? { group_name: groupName } : {}),
           conv,
           context_count: context.lines.length,
           wake_reason: wakeReason,
@@ -1089,29 +1123,60 @@ export class QQOfficialWorld implements World {
     const host = this.host;
     if (!host) return;
     const events = host.store.range({ source: this.id });
+    const nowMs = this.now();
+    const maxSeqByMsgId = new Map<string, number>();
     let maxShort = 0;
+
     for (const e of events) {
       const meta = e.meta ?? {};
       const conv = meta.conv as Partial<OfficialConv> | undefined;
       const validConv = (conv?.kind === 'group' || conv?.kind === 'private') && typeof conv.id === 'string'
         ? { kind: conv.kind, id: conv.id }
         : null;
+      const groupName = typeof meta.group_name === 'string' ? meta.group_name.trim() : '';
+
       if (validConv) {
-        if (validConv.kind === 'group' && !this.knownGroups.has(validConv.id)) {
-          this.knownGroups.set(validConv.id, { id: validConv.id, name: '', lastActiveAt: e.ts });
-        } else if (validConv.kind === 'private' && !this.knownPrivates.has(validConv.id)) {
-          this.knownPrivates.set(validConv.id, { id: validConv.id, name: '', lastActiveAt: e.ts });
+        if (validConv.kind === 'group') {
+          const prev = this.knownGroups.get(validConv.id);
+          const newerTs = !prev || (Date.parse(e.ts) || 0) >= (Date.parse(prev.lastActiveAt) || 0)
+            ? e.ts
+            : prev.lastActiveAt;
+          this.knownGroups.set(validConv.id, {
+            id: validConv.id,
+            name: groupName || prev?.name || '',
+            lastActiveAt: newerTs,
+          });
+        } else {
+          const prev = this.knownPrivates.get(validConv.id);
+          const newerTs = !prev || (Date.parse(e.ts) || 0) >= (Date.parse(prev.lastActiveAt) || 0)
+            ? e.ts
+            : prev.lastActiveAt;
+          this.knownPrivates.set(validConv.id, {
+            id: validConv.id,
+            name: prev?.name || '',
+            lastActiveAt: newerTs,
+          });
         }
       }
+
       const sid = typeof meta.sender_id === 'string' ? meta.sender_id : undefined;
       const sname = typeof meta.sender_name === 'string' ? meta.sender_name : undefined;
       if (sid && sname) {
         this.nameByOpenId.set(sid, sname);
         if (validConv?.kind === 'private') {
           const p = this.knownPrivates.get(validConv.id);
-          if (p && !p.name) p.name = sname;
+          if (p) p.name = sname;
         }
       }
+
+      if (e.type === 'qq.self') {
+        const passiveMsgId = typeof meta.passive_msg_id === 'string' ? meta.passive_msg_id : '';
+        const passiveMsgSeq = Number(meta.passive_msg_seq);
+        if (passiveMsgId && Number.isInteger(passiveMsgSeq) && passiveMsgSeq > 0) {
+          maxSeqByMsgId.set(passiveMsgId, Math.max(maxSeqByMsgId.get(passiveMsgId) ?? 0, passiveMsgSeq));
+        }
+      }
+
       const shortId = Number(meta.short_id);
       const rawMsgId = typeof meta.message_id === 'string' ? meta.message_id : '';
       if (Number.isInteger(shortId) && shortId > 0) {
@@ -1125,7 +1190,9 @@ export class QQOfficialWorld implements World {
             ts: e.ts,
             receivedAtMs: Date.parse(e.ts) || 0,
             nextSeq: 1,
-            maxReplies: validConv.kind === 'group' ? this.cfg.groupPassiveReplyLimit : C2C_PASSIVE_MAX_REPLIES,
+            maxReplies: validConv.kind === 'group'
+              ? Math.max(1, Math.min(50, Math.floor(this.cfg.groupPassiveReplyLimit) || 5))
+              : C2C_PASSIVE_MAX_REPLIES,
             canPassiveReply: e.type === 'qq.message',
           };
           this.knownByShortId.set(String(shortId), rec);
@@ -1133,33 +1200,74 @@ export class QQOfficialWorld implements World {
         }
       }
     }
+
+    for (const [msgId, usedSeq] of maxSeqByMsgId.entries()) {
+      const rec = this.knownByRawId.get(msgId);
+      if (rec) rec.nextSeq = Math.max(rec.nextSeq, usedSeq + 1);
+    }
+
+    for (const rec of this.knownByRawId.values()) {
+      if (!rec.canPassiveReply) continue;
+      if (rec.receivedAtMs <= 0 || nowMs - rec.receivedAtMs > PASSIVE_WINDOW_MS) continue;
+      const key = formatOfficialConv(rec.conv);
+      const cur = this.passiveAnchors.get(key);
+      if (!cur || rec.receivedAtMs >= cur.receivedAtMs) {
+        this.passiveAnchors.set(key, {
+          rawMsgId: rec.rawMsgId,
+          receivedAtMs: rec.receivedAtMs,
+          nextSeq: rec.nextSeq,
+          maxReplies: rec.maxReplies,
+        });
+      }
+    }
+
     this.nextShortId = maxShort + 1;
   }
 
-  private async downloadIncomingImages(urls: string[], prefix: string): Promise<BlobInput[]> {
+  private async downloadIncomingImages(
+    urls: string[],
+    prefix: string,
+  ): Promise<{ blobs: BlobInput[]; failedCount: number }> {
+    const valid = urls.map((url, idx) => ({ url, idx })).filter((item) => Boolean(item.url));
+    if (valid.length === 0) return { blobs: [], failedCount: 0 };
+
+    const settled = await Promise.all(
+      valid.map(async ({ url, idx }): Promise<BlobInput | null> => {
+        try {
+          const img = await this.downloadImage(url, DEFAULT_IMAGE_DOWNLOAD_OPTIONS);
+          return {
+            bytes: img.buffer,
+            mime: img.mime,
+            name: `${prefix}-${idx + 1}.${extensionForMime(img.mime)}`,
+            fallbackText: `QQ图片 ${idx + 1}`,
+          };
+        } catch (err) {
+          this.log.warn('下载 QQ 官方入站图片失败', { url: url.slice(0, 80), error: String(err) });
+          return null;
+        }
+      }),
+    );
+
     const blobs: BlobInput[] = [];
-    for (let i = 0; i < urls.length; i++) {
-      const url = urls[i];
-      if (!url) continue;
-      try {
-        const img = await this.downloadImage(url, DEFAULT_IMAGE_DOWNLOAD_OPTIONS);
-        blobs.push({
-          bytes: img.buffer,
-          mime: img.mime,
-          name: `${prefix}-${i + 1}.${extensionForMime(img.mime)}`,
-          fallbackText: `QQ图片 ${i + 1}`,
-        });
-      } catch (err) {
-        this.log.warn('下载 QQ 官方入站图片失败', { url: url.slice(0, 80), error: String(err) });
-      }
+    let failedCount = 0;
+    for (const item of settled) {
+      if (item) blobs.push(item);
+      else failedCount++;
     }
-    return blobs;
+    return { blobs, failedCount };
   }
 
   private convLabel(conv: OfficialConv): string {
     if (conv.kind === 'private') return '私聊';
     const name = this.knownGroups.get(conv.id)?.name;
     return name ? `群「${name}」` : `群「${shortOpenId(conv.id)}」`;
+  }
+
+  /** Delivered group message header includes full `group:<group_openid>` so brand-new groups are immediately addressable. */
+  private deliveredConvLabel(conv: OfficialConv): string {
+    if (conv.kind === 'private') return '私聊';
+    const name = this.knownGroups.get(conv.id)?.name;
+    return name ? `群「${name}」 group:${conv.id}` : `群 group:${conv.id}`;
   }
 
   private targetDesc(conv: OfficialConv): string {
@@ -1204,6 +1312,18 @@ export class QQOfficialWorld implements World {
       return { msgId: anchor.rawMsgId, msgSeq };
     }
     return null;
+  }
+
+  /** Rolls back a locally claimed passive slot when QQ API rejects a send before consuming `msg_seq`. */
+  private rollbackPassiveSlot(conv: OfficialConv, slot: { msgId: string; msgSeq: number }): void {
+    const rec = this.knownByRawId.get(slot.msgId);
+    if (rec && rec.nextSeq === slot.msgSeq + 1) {
+      rec.nextSeq = slot.msgSeq;
+    }
+    const anchor = this.passiveAnchors.get(formatOfficialConv(conv));
+    if (anchor && anchor.rawMsgId === slot.msgId && anchor.nextSeq === slot.msgSeq + 1) {
+      anchor.nextSeq = slot.msgSeq;
+    }
   }
 
   /** Sends proactive messages from external script push API (bypasses LLM completely). */
@@ -1335,6 +1455,7 @@ export class QQOfficialWorld implements World {
     return [
       this.sendTool(),
       this.setAliasTool(),
+      this.contextTool(),
       ...createOfficialHistoryTools({
         source: this.id,
         host: () => this.host,
@@ -1342,6 +1463,58 @@ export class QQOfficialWorld implements World {
         timezone: this.timezone,
       }),
     ];
+  }
+
+  private contextTool(): ToolDef {
+    return {
+      ...QQ_CONTEXT_DECL,
+      handler: async () => {
+        const nowMs = this.now();
+        const bot = this.gateway?.botUser;
+        const sections: string[] = [];
+        sections.push(
+          bot
+            ? `机器人身份：${bot.username} (ID: ${bot.id})`
+            : '机器人身份：与 QQ 官方网关尚未就绪',
+        );
+
+        const passiveHint = (conv: OfficialConv): string => {
+          const anchor = this.passiveAnchors.get(formatOfficialConv(conv));
+          if (!anchor) return '当前无可复用被动回复窗口';
+          const remainMs = PASSIVE_WINDOW_MS - (nowMs - anchor.receivedAtMs);
+          const remainSlots = Math.max(0, anchor.maxReplies - anchor.nextSeq + 1);
+          if (remainMs <= 0 || remainSlots <= 0) return '被动回复窗口已过期或额度已用完';
+          return `被动回复可用（约剩 ${Math.max(1, Math.ceil(remainMs / 60_000))} 分钟，余 ${remainSlots} 次）`;
+        };
+
+        const convLines: string[] = [];
+        for (const g of this.knownGroups.values()) {
+          if (!this.isConvAllowed({ kind: 'group', id: g.id })) continue;
+          const label = g.name ? `群「${g.name}」` : '群';
+          convLines.push(`- ${label} to="group:${g.id}" · ${passiveHint({ kind: 'group', id: g.id })}`);
+        }
+        for (const p of this.knownPrivates.values()) {
+          if (!this.isConvAllowed({ kind: 'private', id: p.id })) continue;
+          const displayName = this.aliasOf(p.id) || p.name;
+          const label = displayName ? `私聊 ${displayName}` : '私聊';
+          convLines.push(`- ${label} to="private:${p.id}" · ${passiveHint({ kind: 'private', id: p.id })}`);
+        }
+        sections.push(`已知会话：\n${convLines.length ? convLines.join('\n') : '(暂无)'}`);
+
+        const aliases = this.memberAliasMap();
+        if (aliases.size > 0) {
+          sections.push(
+            `群友/好友称呼备注：\n${[...aliases.entries()].map(([id, name]) => `- ${name}(${id})`).join('\n')}`,
+          );
+        }
+
+        const stickers = this.listStickers();
+        sections.push(
+          `表情包库存（blobs/stickers/）：\n${stickers.length ? stickers.map((s) => `- mem:blobs/stickers/${s}`).join('\n') : '(空)'}`,
+        );
+        return sections.join('\n\n');
+      },
+    };
   }
 
   private setAliasTool(): ToolDef {
@@ -1414,7 +1587,7 @@ export class QQOfficialWorld implements World {
           if (!target) {
             return `[bad input] invalid target "${toRaw}"; use "group:<group_openid>" or "private:<user_openid>"`;
           }
-        } else if (replyRec && texts.length <= 1) {
+        } else if (replyRec) {
           target = replyRec.conv;
         } else {
           return '[bad input] provide "to" ("group:<group_openid>" or "private:<user_openid>")';
@@ -1428,6 +1601,12 @@ export class QQOfficialWorld implements World {
         }
         if (replyRec && !sameOfficialConv(replyRec.conv, target)) {
           return `[send failed] #${replyRec.shortId} belongs to another conversation; cannot quote-reply across conversations`;
+        }
+
+        const blockedUrls = texts.flatMap((t) => detectBlockedUrls(t));
+        if (blockedUrls.length > 0) {
+          const preview = [...new Set(blockedUrls)].slice(0, 3).join('、');
+          return `[send blocked] 消息包含网址或域名（${preview}），QQ 官方机器人不允许直接发送链接。请去掉网址、改用网站名或口语文字描述后重新调用 qq_send（本次未消耗回复次数）。`;
         }
 
         let imageBlob: { bytes: Uint8Array; mime: string } | undefined;
@@ -1488,15 +1667,33 @@ export class QQOfficialWorld implements World {
             let resId: string | undefined;
             let resRefIdx: string | undefined;
             if (step.kind === 'text') {
-              const payload = buildTextPayload({
+              const textInput = {
                 kind: target.kind,
                 text: step.text,
                 at: step.at,
                 msgId: passive?.msgId,
                 msgSeq: passive?.msgSeq,
                 refIdx: step.refIdx,
-              });
-              const res = await client.sendMessage(target, payload);
+              };
+              const payload = buildTextPayload(textInput);
+              let res;
+              try {
+                res = await client.sendMessage(target, payload);
+              } catch (sendErr) {
+                if (payload.msg_type === 2 && isMarkdownNotAllowedError(sendErr)) {
+                  this.log.warn('群 Markdown 发送被拒，自动降级为纯文本发送', {
+                    target: formatOfficialConv(target),
+                    error: sendErr instanceof Error ? sendErr.message : String(sendErr),
+                  });
+                  const fallbackPayload = buildPlainFallbackTextPayload(
+                    textInput,
+                    (oid) => this.aliasOf(oid) || this.nameByOpenId.get(oid),
+                  );
+                  res = await client.sendMessage(target, fallbackPayload);
+                } else {
+                  throw sendErr;
+                }
+              }
               resId = res.id;
               resRefIdx = res.ext_info?.ref_idx;
             } else {
@@ -1525,6 +1722,7 @@ export class QQOfficialWorld implements World {
               ? [atMark, step.text].filter(Boolean).join(' ')
               : `[图片: ${step.handle}]`;
 
+            const groupName = target.kind === 'group' ? (this.knownGroups.get(target.id)?.name || undefined) : undefined;
             const env = await host.pushEvent(
               {
                 type: 'qq.self',
@@ -1537,6 +1735,8 @@ export class QQOfficialWorld implements World {
                   short_id: selfShortId,
                   message_id: resId,
                   ref_idx: resRefIdx,
+                  ...(passive ? { passive_msg_id: passive.msgId, passive_msg_seq: passive.msgSeq } : {}),
+                  ...(groupName ? { group_name: groupName } : {}),
                   conv: target,
                 },
               },
@@ -1560,6 +1760,9 @@ export class QQOfficialWorld implements World {
             }
             receipts.push(`[sent #${selfShortId} → ${this.targetDesc(target)}]`);
           } catch (err) {
+            if (passive && !isMsgSeqDuplicateError(err)) {
+              this.rollbackPassiveSlot(target, passive);
+            }
             const friendly = `[send failed] ${formatFriendlyApiError(err)}`;
             return receipts.length ? [...receipts, friendly].join('\n') : friendly;
           }
@@ -1703,6 +1906,10 @@ export function qqOfficialDefinition(opts: {
         qq_set_alias: {
           zh: '为指定 QQ 用户 OpenID 记录或更新称呼/外号（仅存称呼映射，不存聊天内容）。',
           en: 'Remembers or updates a nickname/alias for a QQ user OpenID.',
+        },
+        qq_context: {
+          zh: '实时查看当前机器人身份、已知群聊/私聊 OpenID、被动回复剩余额度、群友备注与可用表情包库存。',
+          en: 'Reads live bot identity, discovered conversations with passive reply status, member aliases, and available stickers.',
         },
         qq_read_history: {
           zh: '读取已落库的 QQ 聊天历史（私聊、被 @ 的群消息及自身回复）。',
