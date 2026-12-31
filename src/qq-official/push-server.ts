@@ -22,11 +22,12 @@ export interface PushRequestInput {
   imageUrl?: string;
   imageBase64?: string;
   imageName?: string;
+  voiceText?: string;
   recordHistory?: boolean;
 }
 
 export interface PushResultItem {
-  kind: 'text' | 'image';
+  kind: 'text' | 'image' | 'voice';
   id?: string;
   timestamp?: string;
 }
@@ -199,11 +200,14 @@ export class PushHttpServer {
       const imageName = typeof body.imageName === 'string' && body.imageName.trim()
         ? body.imageName.trim()
         : undefined;
+      const voiceText = typeof body.voiceText === 'string' && body.voiceText.trim()
+        ? body.voiceText.trim()
+        : undefined;
       const markdown = body.markdown === true;
       const recordHistory = body.recordHistory === true;
 
-      if (!text && !imageUrl && !imageBase64) {
-        sendJson(res, 400, { ok: false, error: 'Provide at least one of text, imageUrl, or imageBase64' });
+      if (!text && !imageUrl && !imageBase64 && !voiceText) {
+        sendJson(res, 400, { ok: false, error: 'Provide at least one of text, imageUrl, imageBase64, or voiceText' });
         return;
       }
 
@@ -215,6 +219,7 @@ export class PushHttpServer {
           imageUrl,
           imageBase64,
           imageName,
+          voiceText,
           recordHistory,
         });
         sendJson(res, 200, { ok: true, target: `${target.kind}:${target.id}`, results });

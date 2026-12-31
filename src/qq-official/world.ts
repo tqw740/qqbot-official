@@ -40,6 +40,7 @@ import {
   formatFriendlyApiError,
   isMarkdownNotAllowedError,
   isMsgSeqDuplicateError,
+  QQOfficialApiError,
   QQOfficialClient,
   SANDBOX_API_BASE_URL,
 } from './client.ts';
@@ -67,6 +68,15 @@ import {
   shortOpenId,
 } from './normalize.ts';
 import { PushHttpServer, type PushRequestInput, type PushResultItem } from './push-server.ts';
+import {
+  DEFAULT_TTS_MODEL,
+  DEFAULT_TTS_REGION,
+  DEFAULT_TTS_VOICE,
+  formatFriendlyTtsError,
+  sanitizeTtsText,
+  synthesizeVoiceSilk,
+  type DashScopeTtsConfig,
+} from './tts.ts';
 import {
   formatOfficialConv,
   parseOfficialConv,
@@ -97,7 +107,7 @@ const STICKER_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const VALID_OPENID_RE = /^[A-Za-z0-9_-]{4,128}$/;
 
 export interface TypingStepHint {
-  kind: 'text' | 'image';
+  kind: 'text' | 'image' | 'voice';
   text?: string;
 }
 
@@ -112,7 +122,7 @@ export function computeTypingDelayMs(
   random: () => number = Math.random,
 ): number {
   const r = Math.min(1, Math.max(0, random()));
-  if (step.kind === 'image') {
+  if (step.kind === 'image' || step.kind === 'voice') {
     return stepIndex === 0
       ? Math.round(150 + r * 200)
       : Math.round(350 + r * 400);
@@ -172,6 +182,18 @@ export interface QQOfficialConfigSection extends WorldSection {
   mailFromName: string;
   /** Optional `OpenID=xxx@qq.com` lines so individual friends can receive their own email reminders. */
   memberEmails: string;
+  /** Alibaba Cloud Model Studio (DashScope) Qwen-Audio-TTS cloned voice synthesis settings. */
+  ttsEnabled: boolean;
+  ttsApiKey: string;
+  ttsWorkspace: string;
+  ttsRegion: string;
+  ttsModel: string;
+  ttsVoice: string;
+  ttsRate: number;
+  ttsPitch: number;
+  ttsVolume: number;
+  /** When true, instructs the bot to prefer replying with voice bubbles by default; when false, sends voice on demand. */
+  ttsPreferVoice: boolean;
 }
 
 export const QQ_OFFICIAL_DEFAULTS: QQOfficialConfigSection = {
@@ -204,6 +226,16 @@ export const QQ_OFFICIAL_DEFAULTS: QQOfficialConfigSection = {
   mailTo: '',
   mailFromName: 'Coo',
   memberEmails: '',
+  ttsEnabled: true,
+  ttsApiKey: '',
+  ttsWorkspace: '',
+  ttsRegion: DEFAULT_TTS_REGION,
+  ttsModel: DEFAULT_TTS_MODEL,
+  ttsVoice: DEFAULT_TTS_VOICE,
+  ttsRate: 1,
+  ttsPitch: 1,
+  ttsVolume: 50,
+  ttsPreferVoice: false,
 };
 
 interface KnownMessageRecord {
@@ -239,6 +271,7 @@ export interface QQOfficialWorldDeps {
   gateway?: QQOfficialGateway;
   downloadImage?: typeof downloadImageBytes;
   sendEmail?: typeof sendSmtpEmail;
+  synthesizeVoice?: typeof synthesizeVoiceSilk;
   pauseMs?: number | ((step: TypingStepHint, stepIndex: number) => number);
   now?: () => number;
   stickersDir?: string;
@@ -248,7 +281,7 @@ export interface QQOfficialWorldDeps {
 const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq_send',
   description:
-    'Send a QQ message immediately via QQ Official Bot API. Prefer "text" for a single short message; use "messages" (at most 3 short strings) only when splitting a quick punchline/follow-up, or pass only "image" for a sticker-only reaction.',
+    'Send a QQ message immediately via QQ Official Bot API. Prefer "text" for a single short message; use "messages" (at most 3 short strings) only when splitting a quick punchline/follow-up, pass "voice" to synthesize and send a playable QQ voice bubble with the cloned voice, or pass only "image" for a sticker-only reaction.',
   tags: ['speak'],
   barrierAfter: false,
   parameters: {
@@ -262,13 +295,13 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
       text: {
         type: 'string',
         description:
-          'Single message text. Optional if messages, image, or at is given. Avoid raw URLs (QQ Official Bot blocks unwhitelisted links). Use regular Unicode emoji instead of QQ native face codes.',
+          'Single message text. Optional if messages, image, voice, or at is given. Avoid raw URLs (QQ Official Bot blocks unwhitelisted links). Use regular Unicode emoji instead of QQ native face codes.',
       },
       messages: {
         type: 'array',
         items: { type: 'string' },
         description:
-          'Optional. 1-3 short text messages sent in sequence when splitting a quick reaction + follow-up; reply_to, at, and image apply to the first.',
+          'Optional. 1-3 short text messages sent in sequence when splitting a quick reaction + follow-up; reply_to, at, image, and voice apply appropriately.',
       },
       at: {
         type: 'array',
@@ -279,6 +312,11 @@ const QQ_SEND_DECL: Omit<ToolDef, 'handler'> = {
       image: {
         type: 'string',
         description: 'Optional. An image handle (log: or mem:) to send. Can be sent alone as a sticker-only reply, or after text as a second message.',
+      },
+      voice: {
+        type: 'string',
+        description:
+          'Optional. Plain conversational spoken text (1-200 chars, no emoji/markdown/URLs) synthesized via cloned TTS voice and sent as a native QQ voice bubble. Can be sent alone or alongside text/image.',
       },
       reply_to: {
         type: 'string',
@@ -313,7 +351,7 @@ const QQ_SET_ALIAS_DECL: Omit<ToolDef, 'handler'> = {
 const QQ_CONTEXT_DECL: Omit<ToolDef, 'handler'> = {
   name: 'qq_context',
   description:
-    'Read live QQ bot status: current bot identity, known group/private conversations with full OpenIDs and remaining passive reply slots, saved member aliases, available stickers in blobs/stickers/, and QQ Mail reminder channel status.',
+    'Read live QQ bot status: current bot identity, known group/private conversations with full OpenIDs and remaining passive reply slots, saved member aliases, available stickers in blobs/stickers/, QQ Mail reminder status, and voice synthesis (TTS) readiness.',
   tags: ['read', 'snapshot'],
   parameters: {
     type: 'object',
@@ -611,6 +649,87 @@ function qqOfficialConfigGroup(language: Language): ConfigGroup {
             ? '可选：每行一条「OpenID=xxx@qq.com」，给亲友小群里其他同学也配置各自的 QQ 邮箱提醒。'
             : 'Optional `OpenID=email` lines so individual group friends can receive their own email reminders.',
         },
+        'worlds.qq.ttsEnabled': {
+          type: 'boolean',
+          title: zhUi ? '启用语音合成 (TTS)' : 'Enable voice synthesis (TTS)',
+          'x-hot': true,
+          description: zhUi
+            ? '开启后机器人可通过阿里云百炼 Qwen-Audio-TTS 将文本合成为 QQ 原生语音条发出。'
+            : 'Allow the bot to synthesize spoken replies into QQ native SILK voice bubbles via Alibaba Cloud Model Studio.',
+        },
+        'worlds.qq.ttsApiKey': {
+          type: 'string',
+          title: zhUi ? '百炼 API Key (TTS)' : 'DashScope API Key (TTS)',
+          'x-hot': true,
+          description: zhUi
+            ? '阿里云百炼 API Key（sk-...；留空时回落环境变量 QQ_TTS_API_KEY / DASHSCOPE_API_KEY）。'
+            : 'Alibaba Cloud Model Studio API Key (falls back to QQ_TTS_API_KEY / DASHSCOPE_API_KEY).',
+        },
+        'worlds.qq.ttsWorkspace': {
+          type: 'string',
+          title: zhUi ? '百炼业务空间 ID' : 'DashScope Workspace ID',
+          'x-hot': true,
+          description: zhUi
+            ? '百炼业务空间 ID（形如 llm-xxxx；需与创建复刻音色时一致；留空回落 QQ_TTS_WORKSPACE / DASHSCOPE_WORKSPACE）。'
+            : 'Model Studio Workspace ID matching the cloned voice (falls back to QQ_TTS_WORKSPACE / DASHSCOPE_WORKSPACE).',
+        },
+        'worlds.qq.ttsRegion': {
+          type: 'string',
+          title: zhUi ? '百炼地域' : 'DashScope Region',
+          'x-hot': true,
+          description: zhUi
+            ? '默认 cn-beijing（华北2北京；留空回落 QQ_TTS_REGION / DASHSCOPE_REGION）。'
+            : 'DashScope region (default cn-beijing; falls back to QQ_TTS_REGION / DASHSCOPE_REGION).',
+        },
+        'worlds.qq.ttsModel': {
+          type: 'string',
+          title: zhUi ? '语音合成模型' : 'TTS Model',
+          'x-hot': true,
+          description: zhUi
+            ? '必须与复刻音色绑定模型完全一致，默认 qwen-audio-3.1-tts-plus（回落 QQ_TTS_MODEL）。'
+            : 'Target TTS model bound to the cloned voice (default qwen-audio-3.1-tts-plus).',
+        },
+        'worlds.qq.ttsVoice': {
+          type: 'string',
+          title: zhUi ? '复刻音色 ID (Voice)' : 'Cloned Voice ID',
+          'x-hot': true,
+          description: zhUi
+            ? '阿里云百炼复刻音色 ID（或预置音色名；留空时回落环境变量 QQ_TTS_VOICE）。'
+            : 'Cloned DashScope voice ID or preset voice name (falls back to QQ_TTS_VOICE).',
+        },
+        'worlds.qq.ttsPreferVoice': {
+          type: 'boolean',
+          title: zhUi ? '聊天默认优先发语音' : 'Prefer voice replies by default',
+          'x-hot': true,
+          description: zhUi
+            ? '关闭（默认）：平时打字聊天，对方要听语音、发来语音或情绪到位时自然发语音条；开启：平时聊天也优先发语音条。'
+            : 'Off (default): send voice on demand or when fitting; On: prefer sending voice bubbles for everyday replies.',
+        },
+        'worlds.qq.ttsRate': {
+          type: 'number',
+          title: zhUi ? '语音语速倍率' : 'TTS speech rate',
+          minimum: 0.5,
+          maximum: 2,
+          'x-hot': true,
+          description: zhUi ? '默认 1.0（范围 0.5～2.0）。' : 'Speech rate multiplier (0.5 - 2.0, default 1.0).',
+        },
+        'worlds.qq.ttsPitch': {
+          type: 'number',
+          title: zhUi ? '语音音调倍率' : 'TTS pitch',
+          minimum: 0.5,
+          maximum: 2,
+          'x-hot': true,
+          description: zhUi ? '默认 1.0（范围 0.5～2.0）。' : 'Pitch multiplier (0.5 - 2.0, default 1.0).',
+        },
+        'worlds.qq.ttsVolume': {
+          type: 'integer',
+          title: zhUi ? '语音音量' : 'TTS volume',
+          minimum: 0,
+          maximum: 100,
+          multipleOf: 1,
+          'x-hot': true,
+          description: zhUi ? '默认 50（范围 0～100）。' : 'Output volume (0 - 100, default 50).',
+        },
       },
     },
   };
@@ -625,6 +744,7 @@ export class QQOfficialWorld implements World {
   private readonly getLanguage: () => Language;
   private readonly downloadImage: typeof downloadImageBytes;
   private readonly sendEmail: typeof sendSmtpEmail;
+  private readonly synthesizeVoice: typeof synthesizeVoiceSilk;
   private readonly nextPause: (step: TypingStepHint, stepIndex: number) => number;
   private readonly now: () => number;
   private readonly stickersDir?: string;
@@ -670,6 +790,7 @@ export class QQOfficialWorld implements World {
     this.getLanguage = deps.language ?? (() => 'zh');
     this.downloadImage = deps.downloadImage ?? downloadImageBytes;
     this.sendEmail = deps.sendEmail ?? sendSmtpEmail;
+    this.synthesizeVoice = deps.synthesizeVoice ?? synthesizeVoiceSilk;
     const pause = deps.pauseMs;
     this.nextPause = pause === undefined
       ? (step, idx) => computeTypingDelayMs(step, idx)
@@ -751,7 +872,7 @@ export class QQOfficialWorld implements World {
     if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535 && this.cfg.pushPort === QQ_OFFICIAL_DEFAULTS.pushPort) {
       return envPort;
     }
-    return Number.isInteger(this.cfg.pushPort) && this.cfg.pushPort > 0 ? this.cfg.pushPort : QQ_OFFICIAL_DEFAULTS.pushPort;
+    return Number.isInteger(this.cfg.pushPort) && this.cfg.pushPort >= 0 ? this.cfg.pushPort : QQ_OFFICIAL_DEFAULTS.pushPort;
   }
 
   private resolvedPushToken(): string {
@@ -792,6 +913,78 @@ export class QQOfficialWorld implements World {
     ).trim();
     const memberEmails = parseMemberEmails(this.cfg.memberEmails);
     return { host, port, user, pass, defaultTo, fromName, memberEmails };
+  }
+
+  private resolvedTtsConfig(): {
+    enabled: boolean;
+    ready: boolean;
+    reason?: string;
+    preferVoice: boolean;
+    config: DashScopeTtsConfig;
+  } {
+    const enabled = this.cfg.ttsEnabled !== false;
+    const apiKey = (this.cfg.ttsApiKey || process.env.QQ_TTS_API_KEY || process.env.DASHSCOPE_API_KEY || '').trim();
+    const workspace = (this.cfg.ttsWorkspace || process.env.QQ_TTS_WORKSPACE || process.env.DASHSCOPE_WORKSPACE || '').trim();
+
+    const envRegion = (process.env.QQ_TTS_REGION || process.env.DASHSCOPE_REGION || '').trim();
+    const region = (
+      envRegion && (!this.cfg.ttsRegion || this.cfg.ttsRegion === QQ_OFFICIAL_DEFAULTS.ttsRegion)
+        ? envRegion
+        : (this.cfg.ttsRegion || envRegion || DEFAULT_TTS_REGION)
+    ).trim();
+
+    const envModel = (process.env.QQ_TTS_MODEL || '').trim();
+    const model = (
+      envModel && (!this.cfg.ttsModel || this.cfg.ttsModel === QQ_OFFICIAL_DEFAULTS.ttsModel)
+        ? envModel
+        : (this.cfg.ttsModel || envModel || DEFAULT_TTS_MODEL)
+    ).trim();
+
+    const envVoice = (process.env.QQ_TTS_VOICE || '').trim();
+    const voice = (
+      envVoice && (!this.cfg.ttsVoice || this.cfg.ttsVoice === QQ_OFFICIAL_DEFAULTS.ttsVoice)
+        ? envVoice
+        : (this.cfg.ttsVoice || envVoice || DEFAULT_TTS_VOICE)
+    ).trim();
+
+    const rate = typeof this.cfg.ttsRate === 'number' && Number.isFinite(this.cfg.ttsRate) ? this.cfg.ttsRate : 1;
+    const pitch = typeof this.cfg.ttsPitch === 'number' && Number.isFinite(this.cfg.ttsPitch) ? this.cfg.ttsPitch : 1;
+    const volume = typeof this.cfg.ttsVolume === 'number' && Number.isFinite(this.cfg.ttsVolume) ? this.cfg.ttsVolume : 50;
+    const preferVoice = this.cfg.ttsPreferVoice === true;
+
+    const config: DashScopeTtsConfig = {
+      apiKey,
+      ...(workspace ? { workspace } : {}),
+      region,
+      model,
+      voice,
+      rate,
+      pitch,
+      volume,
+    };
+
+    if (!enabled) {
+      return { enabled: false, ready: false, reason: '语音合成功能已在设置中关闭（worlds.qq.ttsEnabled=false）。', preferVoice, config };
+    }
+    if (!apiKey) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: '尚未配置百炼 API Key（可在 .env 设置 DASHSCOPE_API_KEY / DASHSCOPE_WORKSPACE，或在 WebUI 的 QQ 官方机器人设置中填写）。',
+        preferVoice,
+        config,
+      };
+    }
+    if (!model || !voice) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: '语音合成模型或音色 ID 为空（请检查 ttsModel 与 ttsVoice）。',
+        preferVoice,
+        config,
+      };
+    }
+    return { enabled: true, ready: true, preferVoice, config };
   }
 
   private resolveEmailRecipient(toOpenId?: string): { ok: true; to: string } | { ok: false; error: string } {
@@ -1569,8 +1762,27 @@ export class QQOfficialWorld implements World {
       results.push({ kind: 'image', id: res.id, timestamp: res.timestamp });
     }
 
+    if (req.voiceText) {
+      const tts = this.resolvedTtsConfig();
+      if (!tts.ready) {
+        throw new Error(tts.reason || 'TTS is not configured');
+      }
+      const synth = await this.synthesizeVoice(tts.config, req.voiceText);
+      const fileInfo = await client.uploadMediaBytes(req.target, {
+        fileType: 3,
+        bytes: synth.silk,
+        fileName: 'voice.silk',
+      });
+      const res = await client.sendMessage(req.target, buildMediaPayload({ fileInfo }));
+      results.push({ kind: 'voice', id: res.id, timestamp: res.timestamp });
+    }
+
     if (req.recordHistory && this.host) {
-      const summary = [req.text, (req.imageUrl || req.imageBase64) ? '[图片]' : ''].filter(Boolean).join(' ');
+      const summary = [
+        req.text,
+        (req.imageUrl || req.imageBase64) ? '[图片]' : '',
+        req.voiceText ? `[语音: ${sanitizeTtsText(req.voiceText)}]` : '',
+      ].filter(Boolean).join(' ');
       await this.host.pushEvent(
         {
           type: 'qq.push',
@@ -1649,12 +1861,20 @@ export class QQOfficialWorld implements World {
       ? stickers.map((name) => `- mem:blobs/stickers/${name}`).join('\n')
       : '';
 
+    const tts = this.resolvedTtsConfig();
+    const ttsText = tts.ready
+      ? (tts.preferVoice
+        ? '语音合成已就绪（当前偏好：优先语音回复）。平时聊天可优先用 `qq_send` 的 `voice` 参数发简短自然的口语语音条（需要发代码、数字清单、或纯表情包时再发文字/图片）。'
+        : '语音合成已就绪（当前偏好：自然按需发语音）。平时正常打字聊天；当对方让你发语音、发来语音消息、或道晚安/撒娇/安慰/情绪特别到位时，可用 `qq_send` 的 `voice` 参数发一条自然语音条。')
+      : '语音合成暂未配置（当前请只用文字或表情包回复，不要传 `voice` 参数）。';
+
     return {
       'qq.identity': identity,
       'qq.conversations': convLines.join('\n'),
       'qq.policy': policy,
       'qq.memberAliases': memberAliases,
       'qq.stickers': stickersText,
+      'qq.tts': ttsText,
     };
   }
 
@@ -1778,6 +1998,13 @@ export class QQOfficialWorld implements World {
             ? `QQ 邮箱提醒通道：已就绪（发件人 ${mailCfg.fromName} <${mailCfg.user}>，默认收件 ${mailCfg.defaultTo}${memberEmailLines.length ? `；已配置好友邮箱：${memberEmailLines.join('、')}` : ''}）`
             : 'QQ 邮箱提醒通道：未配置（超过 58 分钟被动窗口的跨天提醒需配置 QQ_MAIL_USER 与 QQ_MAIL_PASS）',
         );
+
+        const tts = this.resolvedTtsConfig();
+        sections.push(
+          tts.ready
+            ? `语音合成 (TTS)：已就绪（模型 ${tts.config.model}，音色 ${tts.config.voice}${tts.config.workspace ? `，空间 ${tts.config.workspace}` : ''}，模式：${tts.preferVoice ? '优先语音' : '按需发语音'}）`
+            : `语音合成 (TTS)：未就绪（${tts.reason ?? '未配置'}）`,
+        );
         return sections.join('\n\n');
       },
     };
@@ -1828,6 +2055,7 @@ export class QQOfficialWorld implements World {
 
         const toRaw = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
         const imageArg = typeof args.image === 'string' && args.image.trim() ? args.image.trim() : undefined;
+        const voiceArg = typeof args.voice === 'string' && args.voice.trim() ? args.voice.trim() : undefined;
         const replyRec = this.lookupMessage(args.reply_to);
         if (args.reply_to !== undefined && args.reply_to !== null && String(args.reply_to).trim() !== '' && !replyRec) {
           return `[send failed] no recorded QQ message matching reply_to="${String(args.reply_to)}"`;
@@ -1843,8 +2071,8 @@ export class QQOfficialWorld implements World {
         const singleText = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : '';
         const texts = rawMessages.length > 0 ? rawMessages : (singleText ? [singleText] : []);
 
-        if (texts.length === 0 && !imageArg && atList.length === 0) {
-          return '[bad input] provide at least one of text, messages, image, or at';
+        if (texts.length === 0 && !imageArg && !voiceArg && atList.length === 0) {
+          return '[bad input] provide at least one of text, messages, image, voice, or at';
         }
 
         let target: OfficialConv | null = null;
@@ -1883,10 +2111,26 @@ export class QQOfficialWorld implements World {
           imageBlob = got;
         }
 
+        let voiceText: string | undefined;
+        let ttsConfig: DashScopeTtsConfig | undefined;
+        if (voiceArg) {
+          const tts = this.resolvedTtsConfig();
+          if (!tts.ready) {
+            return `[voice unavailable] ${tts.reason ?? '语音合成未配置'}`;
+          }
+          const cleanedVoice = sanitizeTtsText(voiceArg);
+          if (!cleanedVoice) {
+            return '[bad input] voice 文本清理表情与格式后为空，请传入可朗读的中文口语内容';
+          }
+          voiceText = cleanedVoice;
+          ttsConfig = tts.config;
+        }
+
         // Build individual API steps (official API sends text and rich media as distinct messages).
         type SendStep =
           | { kind: 'text'; text: string; at?: string[]; refIdx?: string }
-          | { kind: 'image'; bytes: Uint8Array; mime: string; handle: string; refIdx?: string };
+          | { kind: 'image'; bytes: Uint8Array; mime: string; handle: string; refIdx?: string }
+          | { kind: 'voice'; text: string; ttsConfig: DashScopeTtsConfig; refIdx?: string };
 
         const steps: SendStep[] = [];
         const refIdx = replyRec?.refIdx;
@@ -1914,6 +2158,15 @@ export class QQOfficialWorld implements World {
           });
         }
 
+        if (voiceText && ttsConfig) {
+          steps.push({
+            kind: 'voice',
+            text: voiceText,
+            ttsConfig,
+            ...(steps.length === 0 && refIdx ? { refIdx } : {}),
+          });
+        }
+
         const receipts: string[] = [];
         for (let i = 0; i < steps.length; i++) {
           const step = steps[i]!;
@@ -1924,7 +2177,7 @@ export class QQOfficialWorld implements World {
           }
 
           const delay = this.nextPause(
-            step.kind === 'text' ? { kind: 'text', text: step.text } : { kind: 'image' },
+            step.kind === 'text' ? { kind: 'text', text: step.text } : { kind: step.kind },
             i,
           );
           if (delay > 0) await sleep(delay);
@@ -1932,6 +2185,8 @@ export class QQOfficialWorld implements World {
           try {
             let resId: string | undefined;
             let resRefIdx: string | undefined;
+            let voiceDurationMs: number | undefined;
+            let voiceSpokenText: string | undefined;
             if (step.kind === 'text') {
               const textInput = {
                 kind: target.kind,
@@ -1962,12 +2217,30 @@ export class QQOfficialWorld implements World {
               }
               resId = res.id;
               resRefIdx = res.ext_info?.ref_idx;
-            } else {
+            } else if (step.kind === 'image') {
               const ext = extensionForMime(step.mime);
               const fileInfo = await client.uploadMediaBytes(target, {
                 fileType: 1,
                 bytes: step.bytes,
                 fileName: `image.${ext}`,
+              });
+              const payload = buildMediaPayload({
+                fileInfo,
+                msgId: passive?.msgId,
+                msgSeq: passive?.msgSeq,
+                refIdx: step.refIdx,
+              });
+              const res = await client.sendMessage(target, payload);
+              resId = res.id;
+              resRefIdx = res.ext_info?.ref_idx;
+            } else {
+              const synth = await this.synthesizeVoice(step.ttsConfig, step.text);
+              voiceDurationMs = synth.durationMs;
+              voiceSpokenText = synth.spokenText;
+              const fileInfo = await client.uploadMediaBytes(target, {
+                fileType: 3,
+                bytes: synth.silk,
+                fileName: 'voice.silk',
               });
               const payload = buildMediaPayload({
                 fileInfo,
@@ -1986,7 +2259,9 @@ export class QQOfficialWorld implements World {
               : '';
             const selfBody = step.kind === 'text'
               ? [atMark, step.text].filter(Boolean).join(' ')
-              : `[图片: ${step.handle}]`;
+              : step.kind === 'image'
+                ? `[图片: ${step.handle}]`
+                : `[语音(${Math.max(1, Math.round((voiceDurationMs ?? 0) / 1000))}秒): ${voiceSpokenText ?? step.text}]`;
 
             const groupName = target.kind === 'group' ? (this.knownGroups.get(target.id)?.name || undefined) : undefined;
             const env = await host.pushEvent(
@@ -2001,6 +2276,7 @@ export class QQOfficialWorld implements World {
                   short_id: selfShortId,
                   message_id: resId,
                   ref_idx: resRefIdx,
+                  ...(voiceDurationMs !== undefined ? { voice_duration_ms: voiceDurationMs } : {}),
                   ...(passive ? { passive_msg_id: passive.msgId, passive_msg_seq: passive.msgSeq } : {}),
                   ...(groupName ? { group_name: groupName } : {}),
                   conv: target,
@@ -2029,7 +2305,9 @@ export class QQOfficialWorld implements World {
             if (passive && !isMsgSeqDuplicateError(err)) {
               this.rollbackPassiveSlot(target, passive);
             }
-            const friendly = `[send failed] ${formatFriendlyApiError(err)}`;
+            const friendly = step.kind === 'voice'
+              ? `[send failed] ${err instanceof QQOfficialApiError ? formatFriendlyApiError(err) : formatFriendlyTtsError(err)}`
+              : `[send failed] ${formatFriendlyApiError(err)}`;
             return receipts.length ? [...receipts, friendly].join('\n') : friendly;
           }
         }
@@ -2092,6 +2370,7 @@ export class QQOfficialWorld implements World {
 
     const mailCfg = this.resolvedMailConfig();
     const mailReady = Boolean(mailCfg.user && mailCfg.pass && isValidEmailAddress(mailCfg.defaultTo));
+    const ttsCfg = this.resolvedTtsConfig();
 
     return {
       label: zhUi ? 'QQ 官方机器人' : 'QQ Official Bot',
@@ -2102,6 +2381,17 @@ export class QQOfficialWorld implements World {
           label: zhUi ? 'QQ 邮箱提醒' : 'QQ Mail',
           state: mailReady ? 'online' : 'offline',
           hint: mailReady ? mailCfg.defaultTo : (zhUi ? '未配置 QQ 邮箱与授权码' : 'Not configured'),
+        },
+        {
+          label: zhUi ? '语音合成 TTS' : 'Voice TTS',
+          state: ttsCfg.ready ? 'online' : 'offline',
+          hint: ttsCfg.ready
+            ? `${ttsCfg.config.model} · ${shortOpenId(ttsCfg.config.voice)}`
+            : (!ttsCfg.enabled
+              ? (zhUi ? '已关闭' : 'Disabled')
+              : (!ttsCfg.config.apiKey
+                ? (zhUi ? '未配置百炼 API Key' : 'Missing DashScope API Key')
+                : (zhUi ? '未配置音色 ID' : 'Missing Voice ID'))),
         },
       ],
       badges: [
@@ -2148,6 +2438,10 @@ export class QQOfficialWorld implements World {
               description: zhUi ? '工作区 blobs/stickers/ 下可直接发送的表情包列表。' : 'Available sticker handles under blobs/stickers/.',
               multiline: true,
             },
+            {
+              name: 'qq.tts',
+              description: zhUi ? '当前语音合成（TTS）可用状态与语音回复偏好。' : 'Current TTS availability and voice reply preference.',
+            },
           ],
         },
       ],
@@ -2174,8 +2468,8 @@ export function qqOfficialDefinition(opts: {
     describe: {
       tools: describeTools(QQ_OFFICIAL_TOOL_DECLS, {
         qq_send: {
-          zh: '通过 QQ 官方机器人 API 发送一条或多条消息（文字、短句连发、群 @ 成员、纯表情包/图片或引用回复）。',
-          en: 'Sends one or more QQ messages via QQ Official Bot API (text, short burst, group @-mentions, sticker-only/image, or quote reply).',
+          zh: '通过 QQ 官方机器人 API 发送一条或多条消息（文字、短句连发、群 @ 成员、纯表情包/图片、专属复刻音色语音条或引用回复）。',
+          en: 'Sends one or more QQ messages via QQ Official Bot API (text, short burst, group @-mentions, sticker-only/image, cloned TTS voice bubble, or quote reply).',
         },
         qq_set_alias: {
           zh: '为指定 QQ 用户 OpenID 记录或更新称呼/外号（仅存称呼映射，不存聊天内容）。',

@@ -24,6 +24,7 @@
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "react-textarea-autosize": "^8.5.9",
+    "silk-wasm": "^3.7.1",
     "tar-stream": "3.2.1",
     "tsx": "^4.23.15",
     "undici": "7.29.1",
